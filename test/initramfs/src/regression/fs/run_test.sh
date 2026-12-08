@@ -175,6 +175,7 @@ TEST_TMPDIR=/ext2 ./name_max/name_max
 ./ramfs/read_eof
 ./ramfs/read_truncate_race
 ./ramfs/readdir
+./ramfs/truncate_same_size
 
 ./rename/permission
 ./rename/same_inode
