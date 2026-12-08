@@ -1012,6 +1012,36 @@ impl RamInode {
 
         Ok(())
     }
+
+    fn fallocate_impl(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {
+        // The support for flags is consistent with Linux
+        match mode {
+            FallocMode::Allocate => {
+                let new_size = offset + len;
+                if new_size > self.size() {
+                    self.resize_impl(new_size)?;
+                }
+                Ok(())
+            }
+            FallocMode::AllocateKeepSize => {
+                // Do nothing
+                Ok(())
+            }
+            FallocMode::PunchHoleKeepSize => {
+                let file_size = self.size();
+                if offset >= file_size {
+                    return Ok(());
+                }
+                let range = offset..file_size.min(offset + len);
+                // TODO: Think of a more light-weight approach
+                self.inner.as_file().unwrap().lock().fill_zeros(range)
+            }
+            _ => Err(errno!(
+                EOPNOTSUPP,
+                "fallocate with the specified flags is not supported"
+            )),
+        }
+    }
 }
 
 impl FileOps for RamInode {
@@ -1508,33 +1538,13 @@ impl Inode for RamInode {
     }
 
     fn fallocate(&self, mode: FallocMode, offset: usize, len: usize) -> Result<()> {
-        // The support for flags is consistent with Linux
-        match mode {
-            FallocMode::Allocate => {
-                let new_size = offset + len;
-                if new_size > self.size() {
-                    self.resize_impl(new_size)?;
-                }
-                Ok(())
-            }
-            FallocMode::AllocateKeepSize => {
-                // Do nothing
-                Ok(())
-            }
-            FallocMode::PunchHoleKeepSize => {
-                let file_size = self.size();
-                if offset >= file_size {
-                    return Ok(());
-                }
-                let range = offset..file_size.min(offset + len);
-                // TODO: Think of a more light-weight approach
-                self.inner.as_file().unwrap().lock().fill_zeros(range)
-            }
-            _ => Err(errno!(
-                EOPNOTSUPP,
-                "fallocate with the specified flags is not supported"
-            )),
-        }
+        self.fallocate_impl(mode, offset, len)?;
+
+        let now = now();
+        let mut inode_meta = self.metadata.lock();
+        inode_meta.set_mtime(now);
+        inode_meta.set_ctime(now);
+        Ok(())
     }
 
     fn extension(&self) -> &Extension {
