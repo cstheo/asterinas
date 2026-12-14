@@ -10,13 +10,13 @@ pub(crate) mod devpts;
 pub mod devtmpfs;
 pub(crate) mod exfat;
 pub(crate) mod ext2;
+pub(crate) mod fuse;
 pub(crate) mod overlayfs;
 pub(crate) mod procfs;
 pub(crate) mod pseudofs;
 pub(crate) mod ramfs;
 pub(crate) mod sysfs;
 pub(crate) mod tmpfs;
-pub(crate) mod virtiofs;
 
 pub(super) fn init() {
     sysfs::init();
@@ -32,7 +32,7 @@ pub(super) fn init() {
     ext2::init();
     exfat::init();
     overlayfs::init();
-    virtiofs::init();
+    fuse::init();
 }
 
 pub(super) fn init_on_each_cpu() {

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Open regular-file handles for `virtiofs`.
+//! Open regular-file handles of FUSE file systems.
 
 use aster_fuse::{FsyncFlags, FuseOpenFlags, ops::init::FuseInitFlags2};
 use ostd::warn;
 
 use super::{
-    inode::{VirtioFsInode, WriteOffset},
-    open_handle::VirtioFsOpenHandle,
+    inode::{FuseInode, WriteOffset},
+    open_handle::FuseOpenHandle,
+    transport::FuseTransport,
 };
 use crate::{
     events::IoEvents,
@@ -29,16 +30,16 @@ use crate::{
 ///
 /// The handle also records whether I/O should use the page cache or bypass it,
 /// according to the flags returned by the server.
-pub(super) struct VirtioFsFile {
-    inode: Arc<VirtioFsInode>,
-    open_handle: Arc<VirtioFsOpenHandle>,
+pub(super) struct FuseFile<T: FuseTransport> {
+    inode: Arc<FuseInode<T>>,
+    open_handle: Arc<FuseOpenHandle<T>>,
     cache_policy: CachePolicy,
 }
 
-impl VirtioFsFile {
+impl<T: FuseTransport> FuseFile<T> {
     pub(super) fn new(
-        inode: Arc<VirtioFsInode>,
-        open_handle: Arc<VirtioFsOpenHandle>,
+        inode: Arc<FuseInode<T>>,
+        open_handle: Arc<FuseOpenHandle<T>>,
         cache_policy: CachePolicy,
     ) -> Self {
         Self {
@@ -68,7 +69,7 @@ impl VirtioFsFile {
     }
 }
 
-impl Drop for VirtioFsFile {
+impl<T: FuseTransport> Drop for FuseFile<T> {
     fn drop(&mut self) {
         if self.cache_policy != CachePolicy::Cached {
             return;
@@ -84,14 +85,14 @@ impl Drop for VirtioFsFile {
                 let _fs_guard = &fs;
                 if let Err(err) = inode.invalidate_whole_page_cache() {
                     warn!(
-                        "virtiofs flush before release failed for inode {:?}: {:?}",
+                        "FUSE flush before release failed for inode {:?}: {:?}",
                         inode.nodeid(),
                         err
                     );
                 }
 
                 // Keep the handle alive until invalidation finishes, so
-                // `VirtioFsOpenHandle::drop` submits `FUSE_RELEASE` afterward.
+                // `FuseOpenHandle::drop` submits `FUSE_RELEASE` afterward.
                 let _ = &open_handle;
             },
             WorkPriority::Normal,
@@ -99,14 +100,14 @@ impl Drop for VirtioFsFile {
     }
 }
 
-impl Pollable for VirtioFsFile {
+impl<T: FuseTransport> Pollable for FuseFile<T> {
     fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
         let events = IoEvents::IN | IoEvents::OUT;
         events & mask
     }
 }
 
-impl FileOps for VirtioFsFile {
+impl<T: FuseTransport> FileOps for FuseFile<T> {
     fn read_at(
         &self,
         offset: usize,
@@ -159,7 +160,7 @@ impl FileOps for VirtioFsFile {
     }
 }
 
-impl PerOpenFileOps for VirtioFsFile {
+impl<T: FuseTransport> PerOpenFileOps for FuseFile<T> {
     fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
         // `FuseOpenFlags::FOPEN_DIRECT_IO` permits private mappings. Shared
         // mappings additionally require `FuseInitFlags2::DIRECT_IO_ALLOW_MMAP`
@@ -231,7 +232,7 @@ impl PerOpenFileOps for VirtioFsFile {
     }
 }
 
-/// The virtio-fs file I/O caching policy.
+/// The file I/O caching policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CachePolicy {
     /// I/O goes through the page cache.

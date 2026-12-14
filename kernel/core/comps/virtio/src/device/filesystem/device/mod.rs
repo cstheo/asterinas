@@ -8,7 +8,6 @@
 
 mod queue;
 mod request;
-mod session;
 mod virtio_ops;
 mod waiter;
 
@@ -16,8 +15,8 @@ use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use aster_fuse::{
-    FuseCompleteFn, FuseError, FuseNodeId, FuseOperation, FuseUnique, ReplyExpectation,
-    ReplyHeader, ReqHeader,
+    ForgetOperation, ForgetReq, FuseCompleteFn, FuseError, FuseNodeId, FuseOperation, FuseUnique,
+    ReplyExpectation, ReplyHeader, ReqHeader,
 };
 use ostd::{
     mm::{
@@ -29,9 +28,9 @@ use ostd::{
 use queue::FsRequestQueue;
 use request::{FuseRequest, RequestBufs};
 use spin::Once;
-use waiter::{FuseWaiter, ReplyBufs};
+use waiter::ReplyBufs;
 
-pub use self::session::{AttrVersion, FuseSession};
+pub use self::waiter::FuseWaiter;
 use crate::{
     device::filesystem::{
         pool,
@@ -107,7 +106,7 @@ impl FileSystemDevice {
     /// Builds the request before taking the selected request queue `SpinLock`.
     /// The submit path may sleep waiting for free queue descriptors, but the
     /// queue lock is never held across that wait.
-    fn submit_fuse_op<Op: FuseOperation>(
+    pub fn submit_fuse_op<Op: FuseOperation>(
         &self,
         nodeid: FuseNodeId,
         operation: &mut Op,
@@ -121,6 +120,29 @@ impl FileSystemDevice {
         self.submit(queue, request)?;
 
         Ok(waiter)
+    }
+
+    /// Submits a `FUSE_FORGET` request on the high-priority queue.
+    ///
+    /// `FUSE_FORGET` has no reply, so this method never waits for completion.
+    pub fn submit_forget(&self, nodeid: FuseNodeId, nlookup: u64) -> Result<(), FuseError> {
+        let mut operation = ForgetOperation::new(ForgetReq::new(nlookup));
+        let request = self.prepare_request(nodeid, &mut operation, None, None)?;
+        self.submit(self.hiprio_queue.as_ref(), request)
+    }
+
+    /// Allocates a buffer for data sent to the server.
+    pub fn alloc_request_buf(&self, len: usize) -> Result<FuseRequestBuf, FuseError> {
+        self.to_device_pool
+            .alloc_request_buf(len)
+            .map_err(FuseError::ResourceAlloc)
+    }
+
+    /// Allocates a buffer for data returned by the server.
+    pub fn alloc_reply_buf(&self, len: usize) -> Result<FuseReplyBuf, FuseError> {
+        self.from_device_pool
+            .alloc_reply_buf(len)
+            .map_err(FuseError::ResourceAlloc)
     }
 
     fn init_completion_taskless(&self) {
@@ -229,10 +251,7 @@ impl FileSystemDevice {
             .checked_add(data_buf_len)
             .ok_or(FuseError::LengthOverflow)?;
 
-        let request_buf = self
-            .to_device_pool
-            .alloc_request_buf(request_buf_len as usize)
-            .map_err(FuseError::ResourceAlloc)?;
+        let request_buf = self.alloc_request_buf(request_buf_len as usize)?;
 
         let request_header = ReqHeader::new(total_len, operation.opcode() as u32, unique, nodeid);
 
@@ -262,13 +281,13 @@ impl FileSystemDevice {
                 None,
             ) => {
                 let mut reply_bufs = ReplyBufs::new(Some(self.alloc_reply_header_buf()?));
-                reply_bufs.push_payload(self.alloc_reply_payload_buf(payload_size.get())?);
+                reply_bufs.push_payload(self.alloc_reply_buf(payload_size.get())?);
                 Ok(reply_bufs)
             }
             (ReplyExpectation::WritePayload { .. }, None) => {
                 let mut reply_bufs = ReplyBufs::new(Some(self.alloc_reply_header_buf()?));
                 reply_bufs.push_payload(
-                    self.alloc_reply_payload_buf(size_of::<aster_fuse::ops::write::WriteReply>())?,
+                    self.alloc_reply_buf(size_of::<aster_fuse::ops::write::WriteReply>())?,
                 );
                 Ok(reply_bufs)
             }
@@ -292,18 +311,8 @@ impl FileSystemDevice {
         }
     }
 
-    fn alloc_reply_payload_buf(&self, payload_size: usize) -> Result<FuseReplyBuf, FuseError> {
-        self.alloc_from_device_buf(payload_size)
-    }
-
     fn alloc_reply_header_buf(&self) -> Result<FuseReplyBuf, FuseError> {
-        self.alloc_from_device_buf(size_of::<ReplyHeader>())
-    }
-
-    fn alloc_from_device_buf(&self, len: usize) -> Result<FuseReplyBuf, FuseError> {
-        self.from_device_pool
-            .alloc_reply_buf(len)
-            .map_err(FuseError::ResourceAlloc)
+        self.alloc_reply_buf(size_of::<ReplyHeader>())
     }
 }
 

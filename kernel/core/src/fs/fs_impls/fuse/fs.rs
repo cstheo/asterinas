@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Virtio-fs filesystem wiring.
-//!
-//! This module defines the filesystem type and objects for virtio-fs.
+//! The mounted FUSE file system.
 
 use aster_fuse::{
     EntryReply, FUSE_ROOT_ID, Kstatfs, StatfsOperation, ops::lookup::LookupOperation,
 };
-use aster_virtio::device::filesystem::device::{self, AttrVersion, FileSystemDevice, FuseSession};
 use device_id::DeviceId;
 
-use super::inode::{InodeCache, VirtioFsInode};
+use super::{
+    inode::{FuseInode, InodeCache},
+    session::{AttrVersion, FuseSession},
+    transport::FuseTransport,
+};
 use crate::{
     fs::{
         pseudofs::AnonDeviceId,
@@ -18,84 +19,39 @@ use crate::{
         vfs::{
             file_system::{FileSystem, FsEventSubscriberStats, SuperBlock},
             inode::Inode,
-            registry::{FsCache, FsCreationCtx, FsProperties, FsType},
         },
     },
     prelude::*,
     vm::page_cache::ErrorRecord,
 };
 
-/// Filesystem magic reported for virtio-fs in `statfs`.
-const VIRTIOFS_MAGIC: u64 = 0x6573_5546;
+/// The magic number that `statfs` reports for FUSE file systems.
+const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 
-/// Block size reported to `statfs` for virtio-fs.
+/// The block size that `statfs` reports for FUSE file systems.
 const BLOCK_SIZE: usize = 4096;
 
-/// The `virtiofs` filesystem type.
-pub(super) struct VirtioFsType {
-    cache: FsCache<String>,
-}
-
-pub(super) static VIRTIOFS_TYPE: VirtioFsType = VirtioFsType {
-    cache: FsCache::new(),
-};
-
-impl FsType for VirtioFsType {
-    type Key = String;
-
-    fn name(&self) -> &'static str {
-        "virtiofs"
-    }
-
-    fn properties(&self) -> FsProperties {
-        FsProperties::empty()
-    }
-
-    fn create(&self, fs_creation_ctx: &mut FsCreationCtx) -> Result<Arc<dyn FileSystem>> {
-        let tag = fs_creation_ctx
-            .source()
-            .ok_or_else(|| errno!(EINVAL, "virtiofs source(tag) is required"))?
-            .to_string();
-
-        let device = device::find_device_by_tag(&tag)
-            .ok_or_else(|| errno!(ENODEV, "virtiofs device is not found"))?;
-
-        Ok(VirtioFs::new(device, tag)? as Arc<dyn FileSystem>)
-    }
-
-    fn obtain_key_and_cache(
-        &self,
-        fs_creation_ctx: &mut FsCreationCtx,
-    ) -> Option<(String, &FsCache<String>)> {
-        let key = fs_creation_ctx.source().map(|tag| tag.to_string())?;
-
-        Some((key, &self.cache))
-    }
-
-    fn sysnode(&self) -> Option<Arc<dyn aster_systree::SysNode>> {
-        None
-    }
-}
-
-/// A mounted virtio-fs filesystem.
-pub(super) struct VirtioFs {
+/// A mounted FUSE file system whose server is reached through `T`.
+pub(super) struct FuseFs<T: FuseTransport> {
+    name: &'static str,
+    source: String,
     sb: SuperBlock,
-    root: Arc<VirtioFsInode>,
-    tag: String,
-    session: Arc<FuseSession>,
-    inode_cache: InodeCache,
+    root: Arc<FuseInode<T>>,
+    session: Arc<FuseSession<T>>,
+    inode_cache: InodeCache<T>,
     /// Writeback errors shared by all inode page caches on this instance.
     fs_error_record: Arc<ErrorRecord>,
     fs_event_subscriber_stats: FsEventSubscriberStats,
 }
 
-impl VirtioFs {
-    fn new(device: Arc<FileSystemDevice>, tag: String) -> Result<Arc<Self>> {
-        let session =
-            FuseSession::new(device).map_err(|_| errno!(EIO, "virtiofs FUSE_INIT failed"))?;
-
-        let anon_device_id =
-            AnonDeviceId::acquire().expect("no device ID is available for virtiofs");
+impl<T: FuseTransport> FuseFs<T> {
+    /// Creates a file system of type `name` that is served through `session`.
+    pub(super) fn new(
+        name: &'static str,
+        source: String,
+        session: Arc<FuseSession<T>>,
+    ) -> Result<Arc<Self>> {
+        let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for FUSE");
         let container_dev_id = anon_device_id.id();
         let statfs = session.do_fuse_op(FUSE_ROOT_ID, StatfsOperation)?.st();
 
@@ -108,7 +64,7 @@ impl VirtioFs {
         let fs_error_record = Arc::new(ErrorRecord::default());
 
         Ok(Arc::new_cyclic(|weak_fs| {
-            let root = VirtioFsInode::new_root(
+            let root = FuseInode::new_root(
                 root_entry,
                 weak_fs.clone(),
                 container_dev_id,
@@ -118,9 +74,10 @@ impl VirtioFs {
             let inode_cache = InodeCache::new(&root);
 
             Self {
+                name,
+                source,
                 sb,
                 root,
-                tag,
                 session,
                 inode_cache,
                 fs_error_record,
@@ -129,7 +86,7 @@ impl VirtioFs {
         }))
     }
 
-    pub(super) fn session(&self) -> &Arc<FuseSession> {
+    pub(super) fn session(&self) -> &Arc<FuseSession<T>> {
         &self.session
     }
 
@@ -137,7 +94,7 @@ impl VirtioFs {
         &self.fs_error_record
     }
 
-    /// Returns the device ID of this virtio-fs mount.
+    /// Returns the device ID of this mount.
     pub(super) fn container_device_id(&self) -> DeviceId {
         self.sb.container_dev_id
     }
@@ -147,28 +104,28 @@ impl VirtioFs {
         self: &Arc<Self>,
         lookup_reply: EntryReply,
         request_attr_version: AttrVersion,
-    ) -> Result<Arc<VirtioFsInode>> {
+    ) -> Result<Arc<FuseInode<T>>> {
         self.inode_cache
             .lookup_inode(lookup_reply, request_attr_version, self)
     }
 
     /// Inserts a newly created inode into the inode cache.
-    pub(super) fn insert_inode_to_cache(&self, inode: &Arc<VirtioFsInode>) {
+    pub(super) fn insert_inode_to_cache(&self, inode: &Arc<FuseInode<T>>) {
         self.inode_cache.insert_inode(inode);
     }
 
     /// Removes an inode from the cache if it is still the cached entry.
     pub(super) fn remove_inode_from_cache(
         &self,
-        inode: &VirtioFsInode,
-    ) -> Option<Weak<VirtioFsInode>> {
+        inode: &FuseInode<T>,
+    ) -> Option<Weak<FuseInode<T>>> {
         self.inode_cache.remove_inode(inode)
     }
 }
 
 impl From<(DeviceId, Kstatfs)> for SuperBlock {
     fn from((container_dev_id, statfs): (DeviceId, Kstatfs)) -> Self {
-        let mut sb = SuperBlock::new(VIRTIOFS_MAGIC, BLOCK_SIZE, NAME_MAX, container_dev_id);
+        let mut sb = SuperBlock::new(FUSE_SUPER_MAGIC, BLOCK_SIZE, NAME_MAX, container_dev_id);
 
         sb.blocks = statfs.blocks() as usize;
         sb.bfree = statfs.bfree() as usize;
@@ -182,13 +139,13 @@ impl From<(DeviceId, Kstatfs)> for SuperBlock {
     }
 }
 
-impl FileSystem for VirtioFs {
+impl<T: FuseTransport> FileSystem for FuseFs<T> {
     fn name(&self) -> &'static str {
-        "virtiofs"
+        self.name
     }
 
     fn source(&self) -> Option<&str> {
-        Some(&self.tag)
+        Some(&self.source)
     }
 
     // TODO: Implement `sync` by issuing `fsync` to open files and syncing the device if supported.

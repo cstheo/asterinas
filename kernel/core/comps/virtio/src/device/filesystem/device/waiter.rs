@@ -59,8 +59,8 @@ impl ReplyBufs {
 
     /// Returns the only payload buffer used by typed reply parsers.
     ///
-    /// `FUSE_INIT`, `FUSE_WRITE`, and typed replies reached through
-    /// `FuseSession::do_fuse_op` use one payload buffer after the reply header.
+    /// `FUSE_INIT`, `FUSE_WRITE`, and other typed replies use one payload
+    /// buffer after the reply header.
     /// A `FUSE_READ` reply may use several page buffers, but
     /// [`FuseOperation::parse_reply`] is not a scatter-gather parser. Rejecting
     /// more than one payload prevents it from silently parsing only the first
@@ -95,7 +95,7 @@ impl FuseWaiter {
     }
 
     /// Parses a typed FUSE operation reply from the payload bytes.
-    pub(super) fn parse_reply<Op: FuseOperation>(
+    pub fn parse_reply<Op: FuseOperation>(
         &self,
         payload_len: usize,
     ) -> Result<Op::Output, FuseError> {
@@ -118,7 +118,7 @@ impl FuseWaiter {
     /// This method may sleep. Callers must not call it while holding a
     /// spinlock, IRQ-disabled guard, or any other lock that cannot be held
     /// across sleep.
-    pub(super) fn wait(&self) -> FuseCompletion {
+    pub fn wait(&self) -> FuseCompletion {
         // FIXME: There is no timeout logic. If the host virtio-fs server stalls,
         // the guest driver task will block indefinitely. Adding timeout support
         // is non-trivial: simply dropping the in-flight request is not safe,

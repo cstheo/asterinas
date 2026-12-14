@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Inode implementation for `virtiofs`.
+//! Inode implementation of FUSE file systems.
 
 mod cache;
 mod metadata;
@@ -28,14 +28,15 @@ use aster_fuse::{
         unlink::UnlinkOperation,
     },
 };
-use aster_virtio::device::filesystem::device::AttrVersion;
 pub(super) use cache::InodeCache;
 use device_id::DeviceId;
 pub(super) use metadata::metadata_from_attr;
 
 use super::{
-    fs::VirtioFs,
-    open_handle::{OpenHandles, VirtioFsOpenHandle},
+    fs::FuseFs,
+    open_handle::{FuseOpenHandle, OpenHandles},
+    session::AttrVersion,
+    transport::FuseTransport,
     valid_until,
 };
 use crate::{
@@ -55,8 +56,8 @@ use crate::{
     vm::page_cache::{ErrorRecord, PageCache, Vmo},
 };
 
-/// Represents a cached virtio-fs inode and its kernel-side state.
-pub(super) struct VirtioFsInode {
+/// Represents a cached FUSE inode and its kernel-side state.
+pub(super) struct FuseInode<T: FuseTransport> {
     nodeid: FuseNodeId,
     generation: FuseGeneration,
     type_: InodeType,
@@ -66,7 +67,7 @@ pub(super) struct VirtioFsInode {
     /// The size of this inode.
     ///
     /// This field is intentionally kept outside `inner` to avoid deadlocks.
-    /// Since `VirtioFsInode` serves as its own page cache backend, page cache
+    /// Since `FuseInode` serves as its own page cache backend, page cache
     /// operations may call back into this inode through the backend interface
     /// to query the EOF position (i.e., the inode size). If the size were stored
     /// inside `inner`, acquiring the `inner` lock would be required, which could
@@ -82,17 +83,17 @@ pub(super) struct VirtioFsInode {
     /// touched at any time.
     inner: RwMutex<InodeInner>,
     entry_valid_until: Mutex<Duration>,
-    open_handles: OpenHandles,
-    fs: Weak<VirtioFs>,
+    open_handles: OpenHandles<T>,
+    fs: Weak<FuseFs<T>>,
     extension: Extension,
     weak_self: Weak<Self>,
 }
 
-impl VirtioFsInode {
+impl<T: FuseTransport> FuseInode<T> {
     /// Creates the root inode.
     pub(super) fn new_root(
         root_entry: EntryReply,
-        fs: Weak<VirtioFs>,
+        fs: Weak<FuseFs<T>>,
         container_device_id: DeviceId,
         attr_version: AttrVersion,
         fs_error_record: &Arc<ErrorRecord>,
@@ -110,7 +111,7 @@ impl VirtioFsInode {
     }
 
     /// Creates an inode from a fresh FUSE entry reply.
-    pub(super) fn new_from_entry_reply(entry_reply: EntryReply, fs: &Arc<VirtioFs>) -> Arc<Self> {
+    pub(super) fn new_from_entry_reply(entry_reply: EntryReply, fs: &Arc<FuseFs<T>>) -> Arc<Self> {
         Self::new(
             entry_reply.nodeid(),
             entry_reply.generation(),
@@ -128,7 +129,7 @@ impl VirtioFsInode {
         nodeid: FuseNodeId,
         generation: FuseGeneration,
         metadata: Metadata,
-        fs: Weak<VirtioFs>,
+        fs: Weak<FuseFs<T>>,
         entry_valid_until: Duration,
         attr_valid_until: Duration,
         attr_version: AttrVersion,
@@ -161,7 +162,7 @@ impl VirtioFsInode {
         })
     }
 
-    pub(super) fn fs_ref(&self) -> Arc<VirtioFs> {
+    pub(super) fn fs_ref(&self) -> Arc<FuseFs<T>> {
         self.fs.upgrade().unwrap()
     }
 
@@ -263,7 +264,7 @@ impl InodeInner {
     }
 }
 
-impl Inode for VirtioFsInode {
+impl<T: FuseTransport> Inode for FuseInode<T> {
     fn size(&self) -> usize {
         self.size()
     }
@@ -274,7 +275,7 @@ impl Inode for VirtioFsInode {
         }
 
         let size =
-            u64::try_from(new_size).map_err(|_| errno!(EFBIG, "virtiofs resize size too large"))?;
+            u64::try_from(new_size).map_err(|_| errno!(EFBIG, "FUSE resize size too large"))?;
 
         let setattr_req = SetattrReq::new(SetattrValid::FATTR_SIZE).set_size(size);
         self.setattr(setattr_req)
@@ -366,7 +367,7 @@ impl Inode for VirtioFsInode {
             // TODO: Support opening special files like device files and named pipes.
             _ => Some(Err(errno!(
                 EOPNOTSUPP,
-                "opening this virtiofs inode type is not supported",
+                "opening this FUSE inode type is not supported",
             ))),
         }
     }
@@ -416,12 +417,12 @@ impl Inode for VirtioFsInode {
             _ => {
                 return Err(errno!(
                     EOPNOTSUPP,
-                    "virtiofs create supports file/dir/socket only"
+                    "FUSE create supports file/dir/socket only"
                 ));
             }
         };
 
-        let child = VirtioFsInode::new_from_entry_reply(create_reply, &fs);
+        let child = FuseInode::new_from_entry_reply(create_reply, &fs);
         fs.insert_inode_to_cache(&child);
 
         Ok(child)
@@ -439,7 +440,7 @@ impl Inode for VirtioFsInode {
             let entry_reply = fs
                 .session()
                 .do_fuse_op(self.nodeid(), SymlinkOperation::new(name, target))?;
-            VirtioFsInode::new_from_entry_reply(entry_reply, &fs)
+            FuseInode::new_from_entry_reply(entry_reply, &fs)
         };
         fs.insert_inode_to_cache(&child);
 
@@ -447,7 +448,7 @@ impl Inode for VirtioFsInode {
     }
 
     fn link(&self, _self_dentry: &Dentry, old_dentry: &Dentry, name: &str) -> Result<()> {
-        let old = old_dentry.inode().downcast_ref::<VirtioFsInode>().unwrap();
+        let old = old_dentry.inode().downcast_ref::<FuseInode<T>>().unwrap();
 
         let fs = self.fs_ref();
         let request_attr_version = fs.session().snapshot_attr_version();
@@ -467,10 +468,7 @@ impl Inode for VirtioFsInode {
     fn unlink(&self, child_dentry: &Dentry) -> Result<()> {
         let fs = self.fs_ref();
         let name = child_dentry.name();
-        let child = child_dentry
-            .inode()
-            .downcast_ref::<VirtioFsInode>()
-            .unwrap();
+        let child = child_dentry.inode().downcast_ref::<FuseInode<T>>().unwrap();
 
         fs.session()
             .do_fuse_op(self.nodeid(), UnlinkOperation::new(&name))?;
@@ -484,10 +482,7 @@ impl Inode for VirtioFsInode {
     fn rmdir(&self, child_dentry: &Dentry) -> Result<()> {
         let fs = self.fs_ref();
         let name = child_dentry.name();
-        let child = child_dentry
-            .inode()
-            .downcast_ref::<VirtioFsInode>()
-            .unwrap();
+        let child = child_dentry.inode().downcast_ref::<FuseInode<T>>().unwrap();
 
         fs.session()
             .do_fuse_op(self.nodeid(), RmdirOperation::new(&name))?;
@@ -507,22 +502,19 @@ impl Inode for VirtioFsInode {
         mode: RenameMode,
     ) -> Result<()> {
         if mode == RenameMode::Exchange {
-            return Err(errno!(
-                EINVAL,
-                "RENAME_EXCHANGE is not supported on virtiofs"
-            ));
+            return Err(errno!(EINVAL, "RENAME_EXCHANGE is not supported on FUSE"));
         }
 
         let new_dir_inode = new_dir_dentry
             .inode()
-            .downcast_ref::<VirtioFsInode>()
+            .downcast_ref::<FuseInode<T>>()
             .unwrap();
         let old_inode = old_child_dentry
             .inode()
-            .downcast_ref::<VirtioFsInode>()
+            .downcast_ref::<FuseInode<T>>()
             .unwrap();
         let replaced_inode =
-            replaced_inode.map(|inode| inode.downcast_ref::<VirtioFsInode>().unwrap());
+            replaced_inode.map(|inode| inode.downcast_ref::<FuseInode<T>>().unwrap());
         let old_name = old_child_dentry.name();
 
         let fs = self.fs_ref();
@@ -574,7 +566,7 @@ impl Inode for VirtioFsInode {
     }
 
     fn revalidate_exists(&self, name: &str, child: &dyn Inode) -> bool {
-        let Some(child) = child.downcast_ref::<VirtioFsInode>() else {
+        let Some(child) = child.downcast_ref::<FuseInode<T>>() else {
             return false;
         };
 
@@ -603,7 +595,7 @@ impl Inode for VirtioFsInode {
     }
 }
 
-impl FileOps for VirtioFsInode {
+impl<T: FuseTransport> FileOps for FuseInode<T> {
     fn read_at(
         &self,
         offset: usize,
@@ -611,10 +603,7 @@ impl FileOps for VirtioFsInode {
         status_flags: StatusFlags,
     ) -> Result<usize> {
         if self.type_ != InodeType::File {
-            return Err(errno!(
-                EBADF,
-                "virtiofs inode I/O requires an open file handle"
-            ));
+            return Err(errno!(EBADF, "FUSE inode I/O requires an open file handle"));
         }
 
         // `execve` may call `read_at` on the inode directly, bypassing the
@@ -631,13 +620,13 @@ impl FileOps for VirtioFsInode {
         _reader: &mut VmReader,
         _status_flags: StatusFlags,
     ) -> Result<usize> {
-        // No current path should call inode-level `write_at` for virtio-fs:
-        // normal writes go through the per-open `VirtioFsFile`, which owns the
+        // No current path should call inode-level `write_at` for FUSE:
+        // normal writes go through the per-open `FuseFile`, which owns the
         // server-provided handle from `FUSE_OPEN`. If a future direct-inode
         // writer appears, it must define the handle semantics explicitly.
         Err(errno!(
             EOPNOTSUPP,
-            "virtiofs inode write_at without an open file handle is not supported"
+            "FUSE inode write_at without an open file handle is not supported"
         ))
     }
 
@@ -647,7 +636,7 @@ impl FileOps for VirtioFsInode {
             .session()
             .do_fuse_op(self.nodeid(), OpendirOperation::new(OpenReq::new(0)))?;
 
-        let dir_handle = VirtioFsOpenHandle::new(
+        let dir_handle = FuseOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
             AccessMode::O_RDONLY,

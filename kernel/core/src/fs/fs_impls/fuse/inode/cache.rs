@@ -1,34 +1,36 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Inode cache for `virtiofs`.
+//! Inode cache of FUSE file systems.
 
-#![short_vis_path::add(virtiofs)]
+#![short_vis_path::add(fuse)]
 
 use aster_fuse::{EntryReply, FuseNodeId};
-use aster_virtio::device::filesystem::device::AttrVersion;
 use hashbrown::HashMap;
 
-use super::{VirtioFs, VirtioFsInode};
+use super::{
+    super::{session::AttrVersion, transport::FuseTransport},
+    FuseFs, FuseInode,
+};
 use crate::prelude::*;
 
 /// In-memory inode cache keyed by FUSE node ID.
-pub(in virtiofs) struct InodeCache {
-    inodes: RwMutex<HashMap<FuseNodeId, Weak<VirtioFsInode>>>,
+pub(in fuse) struct InodeCache<T: FuseTransport> {
+    inodes: RwMutex<HashMap<FuseNodeId, Weak<FuseInode<T>>>>,
 }
 
-impl InodeCache {
-    pub(in virtiofs) fn new(root: &Arc<VirtioFsInode>) -> Self {
+impl<T: FuseTransport> InodeCache<T> {
+    pub(in fuse) fn new(root: &Arc<FuseInode<T>>) -> Self {
         let inodes = RwMutex::new(HashMap::from_iter([(root.nodeid(), Arc::downgrade(root))]));
         Self { inodes }
     }
 
     /// Looks up an inode by FUSE node ID and validates its generation.
-    pub(in virtiofs) fn lookup_inode(
+    pub(in fuse) fn lookup_inode(
         &self,
         lookup_reply: EntryReply,
         request_attr_version: AttrVersion,
-        fs: &Arc<VirtioFs>,
-    ) -> Result<Arc<VirtioFsInode>> {
+        fs: &Arc<FuseFs<T>>,
+    ) -> Result<Arc<FuseInode<T>>> {
         let nodeid = lookup_reply.nodeid();
 
         // An `EntryReply` carries a new lookup reference even when the inode is
@@ -64,20 +66,20 @@ impl InodeCache {
             return Ok(inode);
         }
 
-        let inode = VirtioFsInode::new_from_entry_reply(lookup_reply, fs);
+        let inode = FuseInode::new_from_entry_reply(lookup_reply, fs);
         inode_cache.insert(nodeid, Arc::downgrade(&inode));
 
         Ok(inode)
     }
 
     /// Inserts an inode by FUSE node ID.
-    pub(in virtiofs) fn insert_inode(&self, inode: &Arc<VirtioFsInode>) {
+    pub(in fuse) fn insert_inode(&self, inode: &Arc<FuseInode<T>>) {
         self.inodes
             .write()
             .insert(inode.nodeid(), Arc::downgrade(inode));
     }
 
-    pub(in virtiofs) fn remove_inode(&self, inode: &VirtioFsInode) -> Option<Weak<VirtioFsInode>> {
+    pub(in fuse) fn remove_inode(&self, inode: &FuseInode<T>) -> Option<Weak<FuseInode<T>>> {
         let nodeid = inode.nodeid();
         let mut inodes = self.inodes.write();
 

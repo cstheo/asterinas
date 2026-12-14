@@ -10,7 +10,10 @@ use bitflags::bitflags;
 use ostd::mm::{Infallible, VmReader, VmWriter};
 
 use super::util::read_payload;
-use crate::{FuseError, FuseFileHandle, FuseOpcode, FuseOperation, FuseResult, ReplyExpectation};
+use crate::{
+    FuseCompletion, FuseError, FuseFileHandle, FuseOpcode, FuseOperation, FuseResult,
+    ReplyExpectation,
+};
 
 /// Flags for `FUSE_WRITE` requests.
 ///
@@ -87,6 +90,22 @@ impl WriteReply {
     /// Returns the number of bytes written by the server.
     pub fn size(&self) -> usize {
         self.size as usize
+    }
+
+    /// Returns the completion of a write of `requested_size` bytes whose
+    /// reply payload is `payload_len` bytes long.
+    pub fn completion(&self, payload_len: usize, requested_size: usize) -> FuseCompletion {
+        let written = self.size();
+        if written > requested_size {
+            FuseCompletion::MalformedResponse
+        } else if written < requested_size {
+            FuseCompletion::ShortWrite {
+                payload_len,
+                written,
+            }
+        } else {
+            FuseCompletion::Complete(payload_len)
+        }
     }
 }
 

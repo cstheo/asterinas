@@ -117,7 +117,7 @@ impl FuseRequest {
             return FuseCompletion::MalformedResponse;
         }
 
-        if !self.is_reply_shape_valid(&reply_header, reply_len) {
+        if !self.reply_expectation.accepts(&reply_header, reply_len) {
             return FuseCompletion::MalformedResponse;
         }
 
@@ -136,51 +136,9 @@ impl FuseRequest {
                 let Ok(write_reply) = reader.read_val::<WriteReply>() else {
                     return FuseCompletion::MalformedResponse;
                 };
-                let written = write_reply.size();
-                if written > requested_size {
-                    FuseCompletion::MalformedResponse
-                } else if written < requested_size {
-                    FuseCompletion::ShortWrite {
-                        payload_len,
-                        written,
-                    }
-                } else {
-                    FuseCompletion::Complete(payload_len)
-                }
+                write_reply.completion(payload_len, requested_size)
             }
             _ => FuseCompletion::Complete(payload_len),
-        }
-    }
-
-    fn is_reply_shape_valid(&self, reply_header: &ReplyHeader, reply_len: usize) -> bool {
-        let reply_header_len = reply_header.len() as usize;
-
-        if reply_header_len != reply_len {
-            return false;
-        }
-
-        let declared_payload_len = reply_header_len - size_of::<ReplyHeader>();
-
-        // A request error reply contains only the common reply header.
-        // Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/fuse/dev.c#L2250-L2253>
-        if reply_header.error() != 0 {
-            return declared_payload_len == 0;
-        }
-
-        match self.reply_expectation {
-            // No-reply requests return before parsing a reply header, so reaching this arm
-            // indicates inconsistent request state.
-            ReplyExpectation::None => false,
-            ReplyExpectation::HeaderOnly => declared_payload_len == 0,
-            ReplyExpectation::FixedPayload(expected_payload_len) => {
-                declared_payload_len == expected_payload_len.get()
-            }
-            ReplyExpectation::VariablePayload(max_payload_len) => {
-                declared_payload_len <= max_payload_len.get()
-            }
-            ReplyExpectation::WritePayload { .. } => {
-                declared_payload_len == size_of::<WriteReply>()
-            }
         }
     }
 }

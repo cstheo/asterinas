@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Open directory handles for `virtiofs`.
+//! Open directory handles of FUSE file systems.
 
 use aster_fuse::{FsyncFlags, FuseOpenFlags};
 
-use super::{inode::VirtioFsInode, open_handle::VirtioFsOpenHandle};
+use super::{inode::FuseInode, open_handle::FuseOpenHandle, transport::FuseTransport};
 use crate::{
     events::IoEvents,
     fs::{
@@ -19,25 +19,25 @@ use crate::{
 /// A per-open directory object backed by a FUSE open handle.
 ///
 /// Readdir and release requests carry this handle.
-pub(super) struct VirtioFsDir {
-    inode: Arc<VirtioFsInode>,
-    open_handle: Arc<VirtioFsOpenHandle>,
+pub(super) struct FuseDir<T: FuseTransport> {
+    inode: Arc<FuseInode<T>>,
+    open_handle: Arc<FuseOpenHandle<T>>,
 }
 
-impl VirtioFsDir {
-    pub(super) fn new(inode: Arc<VirtioFsInode>, open_handle: Arc<VirtioFsOpenHandle>) -> Self {
+impl<T: FuseTransport> FuseDir<T> {
+    pub(super) fn new(inode: Arc<FuseInode<T>>, open_handle: Arc<FuseOpenHandle<T>>) -> Self {
         Self { inode, open_handle }
     }
 }
 
-impl Pollable for VirtioFsDir {
+impl<T: FuseTransport> Pollable for FuseDir<T> {
     fn poll(&self, mask: IoEvents, _poller: Option<&mut PollHandle>) -> IoEvents {
         let events = IoEvents::IN | IoEvents::OUT;
         events & mask
     }
 }
 
-impl FileOps for VirtioFsDir {
+impl<T: FuseTransport> FileOps for FuseDir<T> {
     fn read_at(
         &self,
         _offset: usize,
@@ -69,7 +69,7 @@ impl FileOps for VirtioFsDir {
     }
 }
 
-impl PerOpenFileOps for VirtioFsDir {
+impl<T: FuseTransport> PerOpenFileOps for FuseDir<T> {
     fn check_seekable(&self) -> Result<()> {
         if self
             .open_handle
