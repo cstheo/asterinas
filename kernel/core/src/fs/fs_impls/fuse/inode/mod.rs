@@ -33,7 +33,7 @@ use device_id::DeviceId;
 pub(super) use metadata::metadata_from_attr;
 
 use super::{
-    fs::FuseFs,
+    fs::{BLOCK_SIZE, FuseFs},
     open_handle::{FuseOpenHandle, OpenHandles},
     session::AttrVersion,
     transport::FuseTransport,
@@ -105,6 +105,31 @@ impl<T: FuseTransport> FuseInode<T> {
             fs,
             Duration::MAX,
             valid_until(root_entry.attr_valid(), root_entry.attr_valid_nsec()),
+            attr_version,
+            fs_error_record,
+        )
+    }
+
+    /// Creates a root directory whose attributes the server has not reported.
+    ///
+    /// The attributes are fetched from the server when they are first needed.
+    pub(super) fn new_root_dir(
+        mode: InodeMode,
+        fs: Weak<FuseFs<T>>,
+        container_device_id: DeviceId,
+        attr_version: AttrVersion,
+        fs_error_record: &Arc<ErrorRecord>,
+    ) -> Arc<Self> {
+        let metadata =
+            Metadata::new_dir(FUSE_ROOT_ID.as_u64(), mode, BLOCK_SIZE, container_device_id);
+
+        Self::new(
+            FUSE_ROOT_ID,
+            FuseGeneration::new(0),
+            metadata,
+            fs,
+            Duration::MAX,
+            Duration::ZERO,
             attr_version,
             fs_error_record,
         )

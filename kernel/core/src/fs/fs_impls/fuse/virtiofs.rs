@@ -55,8 +55,9 @@ impl FsType for VirtioFsType {
 
         let device = device::find_device_by_tag(&tag)
             .ok_or_else(|| errno!(ENODEV, "virtiofs device is not found"))?;
-        let session =
-            FuseSession::new(device).map_err(|_| errno!(EIO, "virtiofs FUSE_INIT failed"))?;
+        let session = FuseSession::new(device)
+            .and_then(|session| session.wait_init().map(|()| session))
+            .map_err(|_| errno!(EIO, "virtiofs FUSE_INIT failed"))?;
 
         Ok(FuseFs::new(self.name(), tag, session)? as Arc<dyn FileSystem>)
     }

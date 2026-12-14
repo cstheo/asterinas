@@ -8,7 +8,9 @@
 //! to the server:
 //!
 //! - `virtiofs` sends them to the host through a virtio-fs device.
+//! - `fuse` sends them to a process that reads `/dev/fuse`.
 
+mod dev;
 mod dir;
 mod file;
 mod fs;
@@ -22,6 +24,7 @@ use core::time::Duration;
 
 use aster_fuse::FuseError;
 
+pub(crate) use self::dev::FuseDevFile;
 use crate::{
     errno,
     prelude::{Errno, Error},
@@ -30,6 +33,7 @@ use crate::{
 
 pub(super) fn init() {
     crate::fs::vfs::registry::register(&virtiofs::VIRTIOFS_TYPE).unwrap();
+    crate::fs::vfs::registry::register(&dev::FuseFsType).unwrap();
 }
 
 impl From<FuseError> for Error {
