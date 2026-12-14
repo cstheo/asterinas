@@ -22,6 +22,7 @@ use aster_fuse::{
 };
 use ostd::mm::io::util::HasVmReaderWriter;
 use smallvec::smallvec;
+use spin::Once;
 
 use super::transport::{FuseDataBufs, FuseTransport, FuseWaiter, ReplyBufs, RequestBufs};
 use crate::prelude::*;
@@ -36,37 +37,74 @@ pub(super) struct FuseSession<T: FuseTransport> {
     transport: Arc<T>,
     /// Attribute cache version shared by all inodes in this session.
     attr_version: AtomicU64,
+    /// The `FUSE_INIT` request whose reply has not been handled yet.
+    init_waiter: Mutex<Option<Arc<T::Waiter>>>,
+    /// The protocol state negotiated by `FUSE_INIT`.
+    negotiated: Once<Negotiated>,
+}
+
+/// The protocol state negotiated by `FUSE_INIT`.
+struct Negotiated {
     /// The maximum write size accepted by the server.
     max_write: u32,
     /// The feature flags selected by `FUSE_INIT`.
-    negotiated_flags: FuseInitFlags,
+    flags: FuseInitFlags,
     /// The extended feature flags selected by `FUSE_INIT`.
-    negotiated_flags2: FuseInitFlags2,
+    flags2: FuseInitFlags2,
 }
 
 impl<T: FuseTransport> FuseSession<T> {
-    /// Creates a new FUSE session by performing `FUSE_INIT` negotiation with
-    /// the server.
+    /// Creates a new FUSE session by sending `FUSE_INIT` to the server.
+    ///
+    /// This method does not wait for the reply, because a server may call
+    /// `mount(2)` before it starts to serve requests. The negotiation is
+    /// finished by [`Self::wait_init`] or by the first request that follows.
     pub(super) fn new(transport: Arc<T>) -> Result<Arc<Self>, FuseError> {
-        let requested_flags = Self::init_flags();
         let mut operation = InitOperation::new(InitReq::new(
             FUSE_KERNEL_VERSION,
             FUSE_KERNEL_MINOR_VERSION,
             0,
-            requested_flags,
+            INIT_FLAGS,
             FuseInitFlags2::empty(),
         ));
-        let waiter = transport.submit(FUSE_ROOT_ID, &mut operation, None, None)?;
-        let payload_len = waiter.wait().payload_len()?;
-        let init_reply = waiter.parse_reply::<InitOperation>(payload_len)?;
+        let init_waiter = transport.submit(FUSE_ROOT_ID, &mut operation, None, None)?;
 
-        let max_write = init_reply.max_write().max(MIN_MAX_WRITE);
-        let session = Arc::new(Self {
+        Ok(Arc::new(Self {
             transport,
             attr_version: AtomicU64::new(1),
-            max_write,
-            negotiated_flags: init_reply.flags(),
-            negotiated_flags2: init_reply.flags2(),
+            init_waiter: Mutex::new(Some(init_waiter)),
+            negotiated: Once::new(),
+        }))
+    }
+
+    /// Waits until the `FUSE_INIT` negotiation has finished.
+    ///
+    /// If the negotiation fails, this method and all later requests fail.
+    pub(super) fn wait_init(&self) -> Result<(), FuseError> {
+        if self.negotiated.is_completed() {
+            return Ok(());
+        }
+
+        // Holding the mutex makes concurrent callers wait for the negotiation.
+        let mut init_waiter = self.init_waiter.lock();
+        if self.negotiated.is_completed() {
+            return Ok(());
+        }
+        // FIXME: Linux fails the requests with `ECONNREFUSED` after the server
+        // refuses the connection in its `FUSE_INIT` reply.
+        // Reference: <https://elixir.bootlin.com/linux/v7.3/source/fs/fuse/req.c#L52-L58>
+        let waiter = init_waiter.take().ok_or(NOT_CONNECTED)?;
+
+        let payload_len = waiter.wait().payload_len()?;
+        let init_reply = waiter.parse_reply::<InitOperation>(payload_len)?;
+        if init_reply.major() != FUSE_KERNEL_VERSION {
+            return Err(FuseError::MalformedResponse);
+        }
+
+        let negotiated = self.negotiated.call_once(|| Negotiated {
+            max_write: init_reply.max_write().max(MIN_MAX_WRITE),
+            flags: init_reply.flags(),
+            flags2: init_reply.flags2(),
         });
 
         info!(
@@ -77,17 +115,17 @@ impl<T: FuseTransport> FuseSession<T> {
             FUSE_KERNEL_MINOR_VERSION,
             init_reply.major(),
             init_reply.minor(),
-            requested_flags.bits(),
-            session.negotiated_flags.bits(),
-            init_reply.flags2().bits(),
-            session.max_write,
+            INIT_FLAGS.bits(),
+            negotiated.flags.bits(),
+            negotiated.flags2.bits(),
+            negotiated.max_write,
             init_reply.max_readahead(),
             init_reply.time_gran(),
             init_reply.max_pages(),
             init_reply.map_alignment(),
         );
 
-        Ok(session)
+        Ok(())
     }
 
     /// Sends one FUSE operation and waits for the typed reply.
@@ -101,9 +139,22 @@ impl<T: FuseTransport> FuseSession<T> {
         nodeid: FuseNodeId,
         mut operation: Op,
     ) -> Result<Op::Output, FuseError> {
-        let waiter = self.transport.submit(nodeid, &mut operation, None, None)?;
+        let waiter = self.submit(nodeid, &mut operation, None, None)?;
         let payload_len = waiter.wait().payload_len()?;
         waiter.parse_reply::<Op>(payload_len)
+    }
+
+    /// Submits one FUSE operation after the `FUSE_INIT` negotiation.
+    fn submit<Op: FuseOperation>(
+        &self,
+        nodeid: FuseNodeId,
+        operation: &mut Op,
+        data_bufs: Option<FuseDataBufs<T>>,
+        complete_fn: Option<FuseCompleteFn>,
+    ) -> Result<Arc<T::Waiter>, FuseError> {
+        self.wait_init()?;
+        self.transport
+            .submit(nodeid, operation, data_bufs, complete_fn)
     }
 
     /// Returns the current attribute version for a request snapshot.
@@ -131,29 +182,30 @@ impl<T: FuseTransport> FuseSession<T> {
     }
 
     /// Returns the FUSE feature flags selected after negotiation.
+    ///
+    /// No flag is selected before the negotiation finishes.
     pub(super) fn negotiated_flags(&self) -> FuseInitFlags {
-        self.negotiated_flags
+        self.negotiated
+            .get()
+            .map_or(FuseInitFlags::empty(), |negotiated| negotiated.flags)
     }
 
     /// Returns the extended FUSE feature flags selected after negotiation.
+    ///
+    /// No flag is selected before the negotiation finishes.
     pub(super) fn negotiated_flags2(&self) -> FuseInitFlags2 {
-        self.negotiated_flags2
+        self.negotiated
+            .get()
+            .map_or(FuseInitFlags2::empty(), |negotiated| negotiated.flags2)
     }
 
     /// Returns the maximum write size accepted by the server.
+    ///
+    /// The size is [`MIN_MAX_WRITE`] before the negotiation finishes.
     pub(super) fn max_write(&self) -> u32 {
-        self.max_write
-    }
-
-    fn init_flags() -> FuseInitFlags {
-        FuseInitFlags::ASYNC_READ
-            | FuseInitFlags::ATOMIC_O_TRUNC
-            | FuseInitFlags::AUTO_INVAL_DATA
-            | FuseInitFlags::BIG_WRITES
-            | FuseInitFlags::HANDLE_KILLPRIV
-            | FuseInitFlags::MAX_PAGES
-            | FuseInitFlags::PARALLEL_DIROPS
-            | FuseInitFlags::INIT_EXT
+        self.negotiated
+            .get()
+            .map_or(MIN_MAX_WRITE, |negotiated| negotiated.max_write)
     }
 
     /// Sends a `FUSE_READ` request and waits for the reply.
@@ -185,7 +237,7 @@ impl<T: FuseTransport> FuseSession<T> {
         complete_fn: Option<FuseCompleteFn>,
     ) -> Result<Arc<T::Waiter>, FuseError> {
         let mut operation = ReadOperation::new(read_request);
-        self.transport.submit(
+        self.submit(
             nodeid,
             &mut operation,
             Some(FuseDataBufs::Read(data_bufs)),
@@ -201,7 +253,7 @@ impl<T: FuseTransport> FuseSession<T> {
         data_buf: T::ReplyBuf,
     ) -> Result<Vec<FuseDirEntry>, FuseError> {
         let mut operation = ReaddirOperation::new(read_request);
-        let waiter = self.transport.submit(
+        let waiter = self.submit(
             nodeid,
             &mut operation,
             Some(FuseDataBufs::Read(smallvec![data_buf.clone()])),
@@ -219,7 +271,7 @@ impl<T: FuseTransport> FuseSession<T> {
     pub(super) fn readlink(&self, nodeid: FuseNodeId) -> Result<String, FuseError> {
         let data_buf = self.alloc_read_buf(MAX_READLINK_LEN)?;
         let mut operation = ReadlinkOperation;
-        let waiter = self.transport.submit(
+        let waiter = self.submit(
             nodeid,
             &mut operation,
             Some(FuseDataBufs::Read(smallvec![data_buf.clone()])),
@@ -264,7 +316,7 @@ impl<T: FuseTransport> FuseSession<T> {
         complete_fn: Option<FuseCompleteFn>,
     ) -> Result<Arc<T::Waiter>, FuseError> {
         let mut operation = WriteOperation::new(write_request);
-        self.transport.submit(
+        self.submit(
             nodeid,
             &mut operation,
             Some(FuseDataBufs::Write(data_bufs)),
@@ -319,6 +371,19 @@ impl<T: FuseTransport> FuseSession<T> {
         self.do_fuse_op(nodeid, FsyncdirOperation::new(fh, fsync_flags))
     }
 }
+
+/// The feature flags that the client requests in `FUSE_INIT`.
+const INIT_FLAGS: FuseInitFlags = FuseInitFlags::ASYNC_READ
+    .union(FuseInitFlags::ATOMIC_O_TRUNC)
+    .union(FuseInitFlags::AUTO_INVAL_DATA)
+    .union(FuseInitFlags::BIG_WRITES)
+    .union(FuseInitFlags::HANDLE_KILLPRIV)
+    .union(FuseInitFlags::MAX_PAGES)
+    .union(FuseInitFlags::PARALLEL_DIROPS)
+    .union(FuseInitFlags::INIT_EXT);
+
+/// The error of requests on a session whose server cannot be reached.
+const NOT_CONNECTED: FuseError = FuseError::RemoteError(-(Errno::ENOTCONN as i32));
 
 /// Monotonically increasing token for FUSE client attribute-cache updates.
 ///

@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     fs::{
+        file::InodeMode,
         pseudofs::AnonDeviceId,
         utils::NAME_MAX,
         vfs::{
@@ -28,8 +29,8 @@ use crate::{
 /// The magic number that `statfs` reports for FUSE file systems.
 const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 
-/// The block size that `statfs` reports for FUSE file systems.
-const BLOCK_SIZE: usize = 4096;
+/// The block size of FUSE file systems, unless the server reports another.
+pub(super) const BLOCK_SIZE: usize = 4096;
 
 /// A mounted FUSE file system whose server is reached through `T`.
 pub(super) struct FuseFs<T: FuseTransport> {
@@ -46,13 +47,14 @@ pub(super) struct FuseFs<T: FuseTransport> {
 
 impl<T: FuseTransport> FuseFs<T> {
     /// Creates a file system of type `name` that is served through `session`.
+    ///
+    /// The statistics and the root inode are queried from the server.
     pub(super) fn new(
         name: &'static str,
         source: String,
         session: Arc<FuseSession<T>>,
     ) -> Result<Arc<Self>> {
-        let anon_device_id = AnonDeviceId::acquire().expect("no device ID is available for FUSE");
-        let container_dev_id = anon_device_id.id();
+        let container_dev_id = alloc_device_id();
         let statfs = session.do_fuse_op(FUSE_ROOT_ID, StatfsOperation)?.st();
 
         // TODO: Update the super block fields based on `statfs` reply.
@@ -61,16 +63,62 @@ impl<T: FuseTransport> FuseFs<T> {
         let sb = SuperBlock::from((container_dev_id, statfs));
 
         let root_entry = session.do_fuse_op(FUSE_ROOT_ID, LookupOperation::new("."))?;
+        let attr_version = session.bump_attr_version();
+
+        Ok(Self::new_with_root(
+            name,
+            source,
+            session,
+            sb,
+            |weak_fs, fs_error_record| {
+                FuseInode::new_root(
+                    root_entry,
+                    weak_fs,
+                    container_dev_id,
+                    attr_version,
+                    fs_error_record,
+                )
+            },
+        ))
+    }
+
+    /// Creates a file system of type `name` that is served through `session`.
+    ///
+    /// The root is a directory of the given mode. No request is sent, so the
+    /// server does not have to be running yet.
+    pub(super) fn new_with_root_mode(
+        name: &'static str,
+        source: String,
+        session: Arc<FuseSession<T>>,
+        root_mode: InodeMode,
+    ) -> Arc<Self> {
+        let container_dev_id = alloc_device_id();
+        // FIXME: Report the statistics of the server in `statfs`.
+        let sb = SuperBlock::new(FUSE_SUPER_MAGIC, BLOCK_SIZE, NAME_MAX, container_dev_id);
+        let attr_version = session.bump_attr_version();
+
+        Self::new_with_root(name, source, session, sb, |weak_fs, fs_error_record| {
+            FuseInode::new_root_dir(
+                root_mode,
+                weak_fs,
+                container_dev_id,
+                attr_version,
+                fs_error_record,
+            )
+        })
+    }
+
+    fn new_with_root(
+        name: &'static str,
+        source: String,
+        session: Arc<FuseSession<T>>,
+        sb: SuperBlock,
+        new_root_fn: impl FnOnce(Weak<Self>, &Arc<ErrorRecord>) -> Arc<FuseInode<T>>,
+    ) -> Arc<Self> {
         let fs_error_record = Arc::new(ErrorRecord::default());
 
-        Ok(Arc::new_cyclic(|weak_fs| {
-            let root = FuseInode::new_root(
-                root_entry,
-                weak_fs.clone(),
-                container_dev_id,
-                session.bump_attr_version(),
-                &fs_error_record,
-            );
+        Arc::new_cyclic(|weak_fs| {
+            let root = new_root_fn(weak_fs.clone(), &fs_error_record);
             let inode_cache = InodeCache::new(&root);
 
             Self {
@@ -83,7 +131,7 @@ impl<T: FuseTransport> FuseFs<T> {
                 fs_error_record,
                 fs_event_subscriber_stats: FsEventSubscriberStats::new(),
             }
-        }))
+        })
     }
 
     pub(super) fn session(&self) -> &Arc<FuseSession<T>> {
@@ -121,6 +169,12 @@ impl<T: FuseTransport> FuseFs<T> {
     ) -> Option<Weak<FuseInode<T>>> {
         self.inode_cache.remove_inode(inode)
     }
+}
+
+fn alloc_device_id() -> DeviceId {
+    AnonDeviceId::acquire()
+        .expect("no device ID is available for FUSE")
+        .id()
 }
 
 impl From<(DeviceId, Kstatfs)> for SuperBlock {
