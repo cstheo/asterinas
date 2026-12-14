@@ -123,6 +123,10 @@ TEST_TMPDIR=/ext2 TEST_DIRECT=1 ./empty_write/empty_write
 
 ./exfat/read_eof
 
+./fuse/device
+./fuse/dir
+./fuse/file
+
 ./getcwd/getcwd
 
 ./inotify/inotify_align

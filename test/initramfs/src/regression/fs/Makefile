@@ -5,6 +5,7 @@ SUBDIRS := \
 	exfat \
 	ext2 \
 	fdatasync \
+	fuse \
 	getcwd \
 	inotify \
 	isolation \
