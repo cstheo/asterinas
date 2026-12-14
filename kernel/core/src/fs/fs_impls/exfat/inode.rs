@@ -12,7 +12,10 @@ use aster_block::{
     id::{Bid, BlockId},
 };
 use io_util::batch::IoBatch;
-use ostd::mm::{VmIo, io::util::HasVmReaderWriter};
+use ostd::{
+    mm::{VmIo, io::util::HasVmReaderWriter},
+    sync::RwMutexWriteGuard,
+};
 
 use super::{
     constants::*,
@@ -83,8 +86,6 @@ impl FatAttr {
 #[derive(Debug)]
 pub(crate) struct ExfatInode {
     inner: RwMutex<ExfatInodeInner>,
-    local_error_record: Arc<ErrorRecord>,
-    fs_error_record: Arc<ErrorRecord>,
     extension: Extension,
 }
 
@@ -103,14 +104,6 @@ struct ExfatInodeInner {
     inode_type: InodeType,
 
     attr: FatAttr,
-
-    /// Start position on disk, this is undefined if the allocated size is 0.
-    start_chain: ExfatChain,
-
-    /// Valid size of the file.
-    size: usize,
-    /// Allocated size, for directory, size is always equal to size_allocated.
-    size_allocated: usize,
 
     /// Access time, updated after reading.
     atime: DosTimestamp,
@@ -141,9 +134,62 @@ struct ExfatInodeInner {
     /// Important: To enlarge the page_cache, we need to update the page_cache size before we update the size of inode, to avoid extra data read.
     /// To shrink the page_cache, we need to update the page_cache size after we update the size of inode, to avoid extra data write.
     page_cache: PageCache,
+    /// The backend of `page_cache`.
+    backend: Arc<ExfatInodeBackend>,
 }
 
-impl BlockAsPageCacheBackend for ExfatInode {
+/// The page cache backend of an exFAT inode.
+///
+/// The page cache is resized with `ExfatInode::inner` locked for writing, and a
+/// resize may read a page through the backend. So the backend locks `stream`
+/// rather than `inner`.
+#[derive(Debug)]
+struct ExfatInodeBackend {
+    /// The backend locks it with pages locked, so no inode page cache may be
+    /// accessed while holding it. It is modified only with `ExfatInode::inner`
+    /// locked for writing.
+    stream: RwMutex<ExfatStream>,
+    fs: Weak<ExfatFs>,
+    local_error_record: Arc<ErrorRecord>,
+    fs_error_record: Arc<ErrorRecord>,
+}
+
+/// The location and sizes of the data of an exFAT inode.
+#[derive(Debug)]
+struct ExfatStream {
+    /// Start position on disk, this is undefined if the allocated size is 0.
+    start_chain: ExfatChain,
+    /// Valid size of the file.
+    size: usize,
+    /// Allocated size, for directory, size is always equal to size_allocated.
+    size_allocated: usize,
+}
+
+impl ExfatInodeBackend {
+    fn new(
+        fs: &Arc<ExfatFs>,
+        start_chain: ExfatChain,
+        size: usize,
+        size_allocated: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stream: RwMutex::new(ExfatStream {
+                start_chain,
+                size,
+                size_allocated,
+            }),
+            fs: Arc::downgrade(fs),
+            local_error_record: Arc::new(ErrorRecord::default()),
+            fs_error_record: fs.fs_error_record().clone(),
+        })
+    }
+
+    fn fs(&self) -> Arc<ExfatFs> {
+        self.fs.upgrade().unwrap()
+    }
+}
+
+impl BlockAsPageCacheBackend for ExfatInodeBackend {
     fn local_error_record(&self) -> Option<&Arc<ErrorRecord>> {
         Some(&self.local_error_record)
     }
@@ -159,18 +205,18 @@ impl BlockAsPageCacheBackend for ExfatInode {
         complete_fn: BioCompleteFn,
         io_batch: &mut IoBatch,
     ) -> Result<()> {
-        let inner = self.inner.read();
-        if inner.size_allocated <= idx * PAGE_SIZE {
+        let stream = self.stream.read();
+        if stream.size_allocated <= idx * PAGE_SIZE {
             return Err(errno!(EINVAL, "invalid read size"));
-        } else if inner.size <= idx * PAGE_SIZE {
-            drop(inner);
+        } else if stream.size <= idx * PAGE_SIZE {
+            drop(stream);
             (complete_fn)(BioStatus::Zeros);
             return Ok(());
         }
-        let fs = inner.fs();
-        let sector_id = inner.get_sector_id(idx * PAGE_SIZE / fs.sector_size())?;
+        let fs = self.fs();
+        let sector_id = stream.get_sector_id(&fs, idx * PAGE_SIZE / fs.sector_size())?;
         fs.block_device().read_blocks_async(
-            BlockId::from_offset(sector_id * inner.fs().sector_size()),
+            BlockId::from_offset(sector_id * fs.sector_size()),
             vec![bio_segment],
             Some(complete_fn),
             io_batch,
@@ -185,19 +231,41 @@ impl BlockAsPageCacheBackend for ExfatInode {
         complete_fn: BioCompleteFn,
         io_batch: &mut IoBatch,
     ) -> Result<()> {
-        let inner = self.inner.read();
-        if inner.size_allocated <= idx * PAGE_SIZE {
+        let stream = self.stream.read();
+        if stream.size_allocated <= idx * PAGE_SIZE {
             return Err(errno!(EINVAL, "invalid write size"));
         }
-        let fs = inner.fs();
-        let sector_id = inner.get_sector_id(idx * PAGE_SIZE / fs.sector_size())?;
+        let fs = self.fs();
+        let sector_id = stream.get_sector_id(&fs, idx * PAGE_SIZE / fs.sector_size())?;
         fs.block_device().write_blocks_async(
-            BlockId::from_offset(sector_id * inner.fs().sector_size()),
+            BlockId::from_offset(sector_id * fs.sector_size()),
             vec![bio_segment],
             Some(complete_fn),
             io_batch,
         )?;
         Ok(())
+    }
+}
+
+impl ExfatStream {
+    /// Get physical sector id from logical sector id for this Inode.
+    fn get_sector_id(&self, fs: &ExfatFs, sector_id: usize) -> Result<usize> {
+        let chain_offset = self
+            .start_chain
+            .walk_to_cluster_at_offset(sector_id * fs.sector_size())?;
+
+        let sect_per_cluster = fs.super_block().sect_per_cluster as usize;
+        let cluster_id = sector_id / sect_per_cluster;
+        let cluster = self.get_physical_cluster((sector_id / sect_per_cluster) as ClusterID)?;
+
+        let sec_offset = sector_id % (fs.super_block().sect_per_cluster as usize);
+        Ok(fs.cluster_to_off(cluster) / fs.sector_size() + sec_offset)
+    }
+
+    /// Get the physical cluster id from the logical cluster id in the inode.
+    fn get_physical_cluster(&self, logical: ClusterID) -> Result<ClusterID> {
+        let chain = self.start_chain.walk(logical)?;
+        Ok(chain.cluster_id())
     }
 }
 
@@ -220,29 +288,28 @@ impl ExfatInodeInner {
         self.fs().find_opened_inode(self.parent_hash)
     }
 
-    /// Get physical sector id from logical sector id for this Inode.
-    fn get_sector_id(&self, sector_id: usize) -> Result<usize> {
-        let chain_offset = self
-            .start_chain
-            .walk_to_cluster_at_offset(sector_id * self.fs().sector_size())?;
-
-        let sect_per_cluster = self.fs().super_block().sect_per_cluster as usize;
-        let cluster_id = sector_id / sect_per_cluster;
-        let cluster = self.get_physical_cluster((sector_id / sect_per_cluster) as ClusterID)?;
-
-        let sec_offset = sector_id % (self.fs().super_block().sect_per_cluster as usize);
-        Ok(self.fs().cluster_to_off(cluster) / self.fs().sector_size() + sec_offset)
+    fn start_chain(&self) -> ExfatChain {
+        self.backend.stream.read().start_chain.clone()
     }
 
-    /// Get the physical cluster id from the logical cluster id in the inode.
-    fn get_physical_cluster(&self, logical: ClusterID) -> Result<ClusterID> {
-        let chain = self.start_chain.walk(logical)?;
-        Ok(chain.cluster_id())
+    fn size(&self) -> usize {
+        self.backend.stream.read().size
+    }
+
+    fn size_allocated(&self) -> usize {
+        self.backend.stream.read().size_allocated
+    }
+
+    /// Locks the location and sizes of the data for writing.
+    ///
+    /// Taking `&mut self` makes the caller hold `ExfatInode::inner` for writing.
+    fn stream_mut(&mut self) -> RwMutexWriteGuard<'_, ExfatStream> {
+        self.backend.stream.write()
     }
 
     /// The number of clusters allocated.
     fn num_clusters(&self) -> u32 {
-        self.start_chain.num_clusters()
+        self.backend.stream.read().start_chain.num_clusters()
     }
 
     fn nr_sectors_allocated(&self) -> usize {
@@ -273,11 +340,11 @@ impl ExfatInodeInner {
     }
 
     fn count_num_sub_inode_and_dir(&self, fs_guard: &MutexGuard<()>) -> Result<(usize, usize)> {
-        if !self.start_chain.is_current_cluster_valid() {
+        if !self.start_chain().is_current_cluster_valid() {
             return Ok((0, 0));
         }
 
-        let iterator = ExfatDentryIterator::new(&self.page_cache, 0, Some(self.size))?;
+        let iterator = ExfatDentryIterator::new(&self.page_cache, 0, Some(self.size()))?;
         let mut sub_inodes = 0;
         let mut sub_dirs = 0;
         for dentry_result in iterator {
@@ -303,24 +370,27 @@ impl ExfatInodeInner {
 
         let sync = self.is_sync();
 
+        let mut stream = self.stream_mut();
         match new_num_clusters.cmp(&num_clusters) {
             Ordering::Greater => {
                 // New clusters should be allocated.
-                self.start_chain
+                stream
+                    .start_chain
                     .extend_clusters(new_num_clusters - num_clusters, sync)?;
             }
             Ordering::Less => {
                 // Some exist clusters should be truncated.
-                self.start_chain
+                stream
+                    .start_chain
                     .remove_clusters_from_tail(num_clusters - new_num_clusters, sync)?;
-                if new_size < self.size {
+                if new_size < stream.size {
                     // Valid data is truncated.
-                    self.size = new_size;
+                    stream.size = new_size;
                 }
             }
             _ => {}
         };
-        self.size_allocated = new_size;
+        stream.size_allocated = new_size;
 
         Ok(())
     }
@@ -367,10 +437,11 @@ impl ExfatInodeInner {
         file_dentry.access_date = self.atime.date;
         file_dentry.access_time = self.atime.time;
 
-        stream_dentry.valid_size = self.size as u64;
-        stream_dentry.size = self.size_allocated as u64;
-        stream_dentry.start_cluster = self.start_chain.cluster_id();
-        stream_dentry.flags = self.start_chain.flags().bits();
+        let start_chain = self.start_chain();
+        stream_dentry.valid_size = self.size() as u64;
+        stream_dentry.size = self.size_allocated() as u64;
+        stream_dentry.start_cluster = start_chain.cluster_id();
+        stream_dentry.flags = start_chain.flags().bits();
 
         dentry_set.set_file_dentry(&file_dentry);
         dentry_set.set_stream_dentry(&stream_dentry);
@@ -458,7 +529,7 @@ impl ExfatInodeInner {
         let fs = self.fs();
         let cluster_size = fs.cluster_size();
 
-        let dentry_position = self.start_chain.walk_to_cluster_at_offset(offset)?;
+        let dentry_position = self.start_chain().walk_to_cluster_at_offset(offset)?;
 
         if let Some(child_inode) = fs.find_opened_inode(make_hash_index(
             dentry_position.0.cluster_id(),
@@ -555,7 +626,7 @@ impl ExfatInodeInner {
             };
 
             if name_upcase.eq(&target_upcase) {
-                let chain_off = self.start_chain.walk_to_cluster_at_offset(offset)?;
+                let chain_off = self.start_chain().walk_to_cluster_at_offset(offset)?;
                 let hash = make_hash_index(chain_off.0.cluster_id(), chain_off.1 as u32);
                 let inode = fs.find_opened_inode(hash).unwrap();
 
@@ -606,8 +677,10 @@ impl ExfatInodeInner {
 
     fn free_all_clusters(&mut self, fs_guard: &MutexGuard<()>) -> Result<()> {
         let num_clusters = self.num_clusters();
-        self.start_chain
-            .remove_clusters_from_tail(num_clusters, self.is_sync())
+        let sync = self.is_sync();
+        self.stream_mut()
+            .start_chain
+            .remove_clusters_from_tail(num_clusters, sync)
     }
 
     fn sync_metadata(&self, fs_guard: &MutexGuard<()>) -> Result<()> {
@@ -617,7 +690,7 @@ impl ExfatInodeInner {
     }
 
     fn sync_data(&self, fs_guard: &MutexGuard<()>) -> Result<()> {
-        self.page_cache.flush_range(0..self.size)?;
+        self.page_cache.flush_range(0..self.size())?;
         Ok(())
     }
 
@@ -662,7 +735,7 @@ impl ExfatInode {
             return Err(errno!(EISDIR));
         }
         let (read_off, read_len) = {
-            let file_size = inner.size;
+            let file_size = inner.size();
             let start = file_size.min(offset);
             let end = file_size.min(offset + writer.avail());
             (start, end - start)
@@ -688,7 +761,7 @@ impl ExfatInode {
         let sector_size = inner.fs().sector_size();
 
         let (read_off, read_len) = {
-            let file_size = inner.size;
+            let file_size = inner.size();
             let start = file_size.min(offset).align_down(sector_size);
             let end = file_size
                 .min(offset + writer.avail())
@@ -702,7 +775,7 @@ impl ExfatInode {
 
         let bio_segment = BioSegment::alloc(1, BioDirection::FromDevice);
 
-        let start_pos = inner.start_chain.walk_to_cluster_at_offset(read_off)?;
+        let start_pos = inner.start_chain().walk_to_cluster_at_offset(read_off)?;
         let cluster_size = inner.fs().cluster_size();
         let mut cur_cluster = start_pos.0.clone();
         let mut cur_offset = start_pos.1;
@@ -739,8 +812,8 @@ impl ExfatInode {
                 return Ok(0);
             }
 
-            let file_size = inner.size;
-            let file_allocated_size = inner.size_allocated;
+            let file_size = inner.size();
+            let file_allocated_size = inner.size_allocated();
             let new_size = offset + write_len;
             let fs = inner.fs();
             let fs_guard = fs.lock();
@@ -762,7 +835,7 @@ impl ExfatInode {
             let mut inner = inner.upgrade();
 
             inner.update_atime_mtime_and_ctime()?;
-            inner.size = new_size;
+            inner.stream_mut().size = new_size;
         }
 
         let inner = self.inner.read();
@@ -790,8 +863,8 @@ impl ExfatInode {
             return Err(errno!(EINVAL, "not block-aligned"));
         }
 
-        let file_size = inner.size;
-        let file_allocated_size = inner.size_allocated;
+        let file_size = inner.size();
+        let file_allocated_size = inner.size_allocated();
         let end_offset = offset + write_len;
 
         let start = offset.min(file_size);
@@ -803,10 +876,7 @@ impl ExfatInode {
         // writing with the page cache.
 
         // FIXME: There may be some concurrent write operations to the page cache happening
-        // in parallel here, which could lead to a race condition. However, due to the current
-        // design limitations of exfat, it is not possible to acquire the inner write lock in
-        // advance, because the page cache flush operation needs to acquire the backend lock,
-        // and the backend here is the inode itself.
+        // in parallel here, which could lead to a race condition.
 
         let mut inner = inner.upgrade();
 
@@ -823,7 +893,7 @@ impl ExfatInode {
         let inner = inner.downgrade();
 
         let bio_segment = BioSegment::alloc(1, BioDirection::ToDevice);
-        let start_pos = inner.start_chain.walk_to_cluster_at_offset(offset)?;
+        let start_pos = inner.start_chain().walk_to_cluster_at_offset(offset)?;
         let cluster_size = inner.fs().cluster_size();
         let mut cur_cluster = start_pos.0.clone();
         let mut cur_offset = start_pos.1;
@@ -845,12 +915,9 @@ impl ExfatInode {
         {
             let mut inner = inner.upgrade();
             inner.update_atime_mtime_and_ctime()?;
-            inner.size = new_size;
+            inner.stream_mut().size = new_size;
 
             // Evict pages that may have been brought in by concurrent readahead.
-            // Downgrade the lock to avoid deadlock with readahead, which may hold page locks
-            // while acquiring an inode read lock in `submit_read_bio()`.
-            let inner = inner.downgrade();
             inner.page_cache.evict_range(start..end_offset)?;
         }
 
@@ -871,7 +938,7 @@ impl ExfatInode {
         let fs = inner.fs();
         let fs_guard = fs.lock();
         let mut inner = self.inner.write();
-        let old_size = inner.size;
+        let old_size = inner.size();
         inner.page_cache.resize(0, old_size)?;
         inner.resize(0, &fs_guard)?;
         Ok(())
@@ -905,7 +972,9 @@ impl ExfatInode {
         let size = root_chain.num_clusters() as usize * sb.cluster_size as usize;
 
         let name = ExfatName::new();
-        let inode = Arc::new_cyclic(|weak_self| ExfatInode {
+        let backend = ExfatInodeBackend::new(&fs, root_chain, size, size);
+        let page_cache = PageCache::new_with_backend(size, Arc::downgrade(&backend) as _).unwrap();
+        let inode = Arc::new(ExfatInode {
             inner: RwMutex::new(ExfatInodeInner {
                 ino: EXFAT_ROOT_INO,
                 dentry_set_position: ExfatChainPosition::default(),
@@ -913,9 +982,6 @@ impl ExfatInode {
                 dentry_entry: 0,
                 inode_type,
                 attr,
-                start_chain: root_chain,
-                size,
-                size_allocated: size,
                 atime: timestamp,
                 mtime: timestamp,
                 ctime: timestamp,
@@ -926,10 +992,9 @@ impl ExfatInode {
                 is_deleted: false,
                 parent_hash: 0,
                 fs: fs_weak,
-                page_cache: PageCache::new_with_backend(size, weak_self.clone() as _).unwrap(),
+                page_cache,
+                backend,
             }),
-            local_error_record: Arc::new(ErrorRecord::default()),
-            fs_error_record: fs.fs_error_record().clone(),
             extension: Extension::new(),
         });
 
@@ -1018,7 +1083,9 @@ impl ExfatInode {
         )?;
 
         let name = dentry_set.get_name(fs.upcase_table())?;
-        let inode = Arc::new_cyclic(|weak_self| ExfatInode {
+        let backend = ExfatInodeBackend::new(&fs, start_chain, size, size_allocated);
+        let page_cache = PageCache::new_with_backend(size, Arc::downgrade(&backend) as _).unwrap();
+        let inode = Arc::new(ExfatInode {
             inner: RwMutex::new(ExfatInodeInner {
                 ino,
                 dentry_set_position,
@@ -1026,9 +1093,6 @@ impl ExfatInode {
                 dentry_entry,
                 inode_type,
                 attr,
-                start_chain,
-                size,
-                size_allocated,
                 atime,
                 mtime,
                 ctime: mtime,
@@ -1039,10 +1103,9 @@ impl ExfatInode {
                 is_deleted: false,
                 parent_hash,
                 fs: fs_weak,
-                page_cache: PageCache::new_with_backend(size, weak_self.clone() as _).unwrap(),
+                page_cache,
+                backend,
             }),
-            local_error_record: Arc::new(ErrorRecord::default()),
-            fs_error_record: fs.fs_error_record().clone(),
             extension: Extension::new(),
         });
 
@@ -1115,7 +1178,7 @@ impl ExfatInode {
     fn find_empty_dentries(&self, num_dentries: usize, fs_guard: &MutexGuard<()>) -> Result<usize> {
         let inner = self.inner.upread();
 
-        let dentry_iterator = ExfatDentryIterator::new(&inner.page_cache, 0, Some(inner.size))?;
+        let dentry_iterator = ExfatDentryIterator::new(&inner.page_cache, 0, Some(inner.size()))?;
 
         let mut contiguous_unused = 0;
         let mut entry_id = 0;
@@ -1138,7 +1201,7 @@ impl ExfatInode {
 
         // Empty entries not found, allocate new cluster.
 
-        if inner.size >= EXFAT_MAX_DENTRIES as usize * DENTRY_SIZE {
+        if inner.size() >= EXFAT_MAX_DENTRIES as usize * DENTRY_SIZE {
             return Err(errno!(ENOSPC));
         }
         let fs = inner.fs();
@@ -1147,16 +1210,19 @@ impl ExfatInode {
             (num_dentries * DENTRY_SIZE).align_up(cluster_size) / cluster_size;
 
         let is_sync = inner.is_sync();
-        let old_size_allocated = inner.size_allocated;
+        let old_size_allocated = inner.size_allocated();
         let new_size_allocated = old_size_allocated + cluster_size * cluster_to_be_allocated;
         {
             let mut inner = inner.upgrade();
-            inner
-                .start_chain
-                .extend_clusters(cluster_to_be_allocated as u32, is_sync)?;
+            {
+                let mut stream = inner.stream_mut();
+                stream
+                    .start_chain
+                    .extend_clusters(cluster_to_be_allocated as u32, is_sync)?;
 
-            inner.size_allocated = new_size_allocated;
-            inner.size = new_size_allocated;
+                stream.size_allocated = new_size_allocated;
+                stream.size = new_size_allocated;
+            }
 
             inner
                 .page_cache
@@ -1208,7 +1274,7 @@ impl ExfatInode {
             inner.num_sub_dirs += 1;
         }
 
-        let pos = inner.start_chain.walk_to_cluster_at_offset(start_off)?;
+        let pos = inner.start_chain().walk_to_cluster_at_offset(start_off)?;
 
         let new_inode = ExfatInode::build_from_dentry_set(
             fs.clone(),
@@ -1300,7 +1366,7 @@ impl ExfatInode {
         }
         inner.visit_sub_inodes(0, sub_dir as usize, &mut child_offsets, fs_guard)?;
 
-        let start_chain = inner.start_chain.clone();
+        let start_chain = inner.start_chain();
         for offset in child_offsets {
             let child_dentry_pos = start_chain.walk_to_cluster_at_offset(offset)?;
             let child_hash =
@@ -1325,7 +1391,7 @@ impl ExfatInode {
         if delete_contents {
             if is_dir {
                 let mut inner = inode.inner.write();
-                let old_size = inner.size;
+                let old_size = inner.size();
                 inner.page_cache.resize(0, old_size)?;
                 inner.resize(0, fs_guard)?;
             }
@@ -1474,7 +1540,7 @@ impl Inode for ExfatInode {
     }
 
     fn size(&self) -> usize {
-        self.inner.read().size
+        self.inner.read().size()
     }
 
     fn resize(&self, _self_dentry: &Dentry, new_size: usize) -> Result<()> {
@@ -1487,7 +1553,7 @@ impl Inode for ExfatInode {
             return Err(errno!(EINVAL));
         }
 
-        let file_size = inner.size;
+        let file_size = inner.size();
         let fs = inner.fs();
         let fs_guard = fs.lock();
 
@@ -1519,7 +1585,7 @@ impl Inode for ExfatInode {
 
         Ok(Metadata {
             ino: inner.ino,
-            size: inner.size,
+            size: inner.size(),
             optimal_block_size: blk_size,
             nr_sectors_allocated: inner.nr_sectors_allocated(),
             last_access_at: inner.atime.as_duration().unwrap_or_default(),
