@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Metadata cache and attribute updates for `VirtioFsInode`.
+//! Metadata cache and attribute updates for `FuseInode`.
 
 use core::{sync::atomic::Ordering, time::Duration};
 
 use aster_fuse::{Attr, FuseAttrReply, FuseInitFlags, SetattrValid};
-use aster_virtio::device::filesystem::device::AttrVersion;
 use device_id::DeviceId;
 
-use super::{super::valid_until, InodeInner, VirtioFsInode};
+use super::{
+    super::{session::AttrVersion, transport::FuseTransport, valid_until},
+    FuseInode, InodeInner,
+};
 use crate::{
     fs::{
         file::{InodeMode, InodeType},
@@ -19,7 +21,7 @@ use crate::{
     time::clocks::{MonotonicCoarseClock, RealTimeCoarseClock},
 };
 
-impl VirtioFsInode {
+impl<T: FuseTransport> FuseInode<T> {
     /// Commits a FUSE attribute reply into the inode metadata cache.
     ///
     /// If `request_attr_version` is still accepted by the inode, the reply is
@@ -192,7 +194,7 @@ pub(super) enum StaleAttrAction {
 }
 
 /// Converts a FUSE `Attr` into the VFS `Metadata` structure.
-pub(in crate::fs::fs_impls::virtiofs) fn metadata_from_attr(
+pub(in crate::fs::fs_impls::fuse) fn metadata_from_attr(
     attr: Attr,
     container_dev_id: DeviceId,
 ) -> Metadata {

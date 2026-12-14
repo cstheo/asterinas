@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Server-issued FUSE open handles for `virtiofs`.
+//! Server-issued FUSE open handles of FUSE file systems.
 
 use aster_fuse::{FuseFileHandle, FuseNodeId, FuseOpenFlags, ops::release::ReleaseOptions};
 
-use super::fs::VirtioFs;
+use super::{fs::FuseFs, transport::FuseTransport};
 use crate::{
     fs::file::{AccessMode, StatusFlags},
     prelude::*,
@@ -14,24 +14,24 @@ use crate::{
 /// A server-issued FUSE open handle.
 ///
 /// This object owns `fh` returned by `FUSE_OPEN` or `FUSE_OPENDIR`.
-pub(super) struct VirtioFsOpenHandle {
+pub(super) struct FuseOpenHandle<T: FuseTransport> {
     fh: FuseFileHandle,
     nodeid: FuseNodeId,
     access_mode: AccessMode,
     status_flags: StatusFlags,
     open_flags: FuseOpenFlags,
-    fs: Weak<VirtioFs>,
+    fs: Weak<FuseFs<T>>,
     release_options: ReleaseOptions,
 }
 
-impl VirtioFsOpenHandle {
+impl<T: FuseTransport> FuseOpenHandle<T> {
     pub(super) fn new(
         fh: FuseFileHandle,
         nodeid: FuseNodeId,
         access_mode: AccessMode,
         status_flags: StatusFlags,
         open_flags: FuseOpenFlags,
-        fs: Weak<VirtioFs>,
+        fs: Weak<FuseFs<T>>,
         release_options: ReleaseOptions,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -66,13 +66,13 @@ impl VirtioFsOpenHandle {
     }
 }
 
-impl Drop for VirtioFsOpenHandle {
+impl<T: FuseTransport> Drop for FuseOpenHandle<T> {
     fn drop(&mut self) {
         let fs = self.fs.clone();
         let nodeid = self.nodeid;
         let fh = self.fh;
         // FIXME: `FUSE_RELEASE` should use the current status flags from the
-        // owning file description. `VirtioFsOpenHandle` can outlive that
+        // owning file description. `FuseOpenHandle` can outlive that
         // context, so release currently uses the flags captured at open time.
         let file_flags = self.file_flags();
         let release_options = self.release_options;
@@ -89,7 +89,7 @@ impl Drop for VirtioFsOpenHandle {
                     .session()
                     .release(nodeid, fh, file_flags, release_options)
                 {
-                    warn!("virtiofs release failed for inode {:?}: {:?}", nodeid, err);
+                    warn!("FUSE release failed for inode {:?}: {:?}", nodeid, err);
                 }
             },
             WorkPriority::Normal,
@@ -97,12 +97,12 @@ impl Drop for VirtioFsOpenHandle {
     }
 }
 
-/// Open handles that have been opened on a virtio-fs inode.
-pub(super) struct OpenHandles {
-    handles: Mutex<Vec<Weak<VirtioFsOpenHandle>>>,
+/// Open handles that have been opened on a FUSE inode.
+pub(super) struct OpenHandles<T: FuseTransport> {
+    handles: Mutex<Vec<Weak<FuseOpenHandle<T>>>>,
 }
 
-impl OpenHandles {
+impl<T: FuseTransport> OpenHandles<T> {
     pub(super) fn new() -> Self {
         Self {
             handles: Mutex::new(Vec::new()),
@@ -110,7 +110,7 @@ impl OpenHandles {
     }
 
     /// Registers a handle, pruning dead weak references first.
-    pub(super) fn insert(&self, handle: &Arc<VirtioFsOpenHandle>) {
+    pub(super) fn insert(&self, handle: &Arc<FuseOpenHandle<T>>) {
         let mut handles = self.handles.lock();
 
         handles.retain(|h| h.strong_count() > 0);
@@ -118,19 +118,19 @@ impl OpenHandles {
     }
 
     /// Finds a readable handle, if any.
-    pub(super) fn find_readable_handle(&self) -> Option<Arc<VirtioFsOpenHandle>> {
+    pub(super) fn find_readable_handle(&self) -> Option<Arc<FuseOpenHandle<T>>> {
         self.find_handle(AccessMode::is_readable)
     }
 
     /// Finds a writable handle, if any.
-    pub(super) fn find_writable_handle(&self) -> Option<Arc<VirtioFsOpenHandle>> {
+    pub(super) fn find_writable_handle(&self) -> Option<Arc<FuseOpenHandle<T>>> {
         self.find_handle(AccessMode::is_writable)
     }
 
     fn find_handle(
         &self,
         accepts_fn: impl Fn(&AccessMode) -> bool,
-    ) -> Option<Arc<VirtioFsOpenHandle>> {
+    ) -> Option<Arc<FuseOpenHandle<T>>> {
         let mut handles = self.handles.lock();
         let mut found = None;
 

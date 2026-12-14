@@ -7,7 +7,7 @@ use core::num::NonZeroUsize;
 use int_to_c_enum::TryFromInt;
 use ostd::mm::{Infallible, VmReader, VmWriter};
 
-use crate::FuseResult;
+use crate::{FuseResult, ReplyHeader, WriteReply};
 
 /// A FUSE protocol operation with typed request and reply bodies.
 ///
@@ -84,6 +84,35 @@ impl ReplyExpectation {
             return Self::HeaderOnly;
         };
         Self::VariablePayload(max_payload_size)
+    }
+
+    /// Returns whether a reply of `reply_len` bytes that starts with
+    /// `reply_header` has the expected shape.
+    pub fn accepts(self, reply_header: &ReplyHeader, reply_len: usize) -> bool {
+        let reply_header_len = reply_header.len() as usize;
+
+        if reply_header_len != reply_len || reply_len < size_of::<ReplyHeader>() {
+            return false;
+        }
+
+        let declared_payload_len = reply_header_len - size_of::<ReplyHeader>();
+
+        // A request error reply contains only the common reply header.
+        // Reference: <https://elixir.bootlin.com/linux/v6.18/source/fs/fuse/dev.c#L2250-L2253>
+        if reply_header.error() != 0 {
+            return declared_payload_len == 0;
+        }
+
+        match self {
+            // A one-way request must not be answered.
+            Self::None => false,
+            Self::HeaderOnly => declared_payload_len == 0,
+            Self::FixedPayload(expected_payload_len) => {
+                declared_payload_len == expected_payload_len.get()
+            }
+            Self::VariablePayload(max_payload_len) => declared_payload_len <= max_payload_len.get(),
+            Self::WritePayload { .. } => declared_payload_len == size_of::<WriteReply>(),
+        }
     }
 }
 

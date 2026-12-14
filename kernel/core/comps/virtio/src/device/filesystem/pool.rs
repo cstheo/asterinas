@@ -122,7 +122,7 @@ impl VirtiofsDmaPool<ToDevice> {
 }
 
 /// Data payload buffers used by FUSE I/O operations.
-pub(super) enum FuseDataBuf {
+pub enum FuseDataBuf {
     /// Data filled by the device for read FUSE operations.
     Read(FuseReplyBufs),
     /// Data sent to the device for write FUSE operations.

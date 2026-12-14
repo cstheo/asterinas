@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Methods and constructors for `VirtioFsInode`.
+//! Methods and constructors for `FuseInode`.
 
-#![short_vis_path::add(virtiofs)]
+#![short_vis_path::add(fuse)]
 
 use core::time::Duration;
 
@@ -17,17 +17,18 @@ use aster_fuse::{
         setattr::SetattrOperation,
     },
 };
-use aster_virtio::device::filesystem::device::AttrVersion;
 use ostd::mm::{VmIo, io::util::HasVmReaderWriter};
 
 use super::{
     super::{
-        dir::VirtioFsDir,
-        file::{CachePolicy, VirtioFsFile},
-        open_handle::VirtioFsOpenHandle,
+        dir::FuseDir,
+        file::{CachePolicy, FuseFile},
+        open_handle::FuseOpenHandle,
+        session::AttrVersion,
+        transport::FuseTransport,
         valid_until,
     },
-    TimeField, VirtioFsInode, WriteOffset,
+    FuseInode, TimeField, WriteOffset,
     metadata::StaleAttrAction,
 };
 use crate::{
@@ -44,9 +45,9 @@ use crate::{
 /// Use one page for each `FUSE_READDIR` request.
 const FUSE_READDIR_BUF_SIZE: u32 = 4096;
 
-impl VirtioFsInode {
+impl<T: FuseTransport> FuseInode<T> {
     /// Reads file data through the page cache.
-    pub(in virtiofs) fn cached_read_at(
+    pub(in fuse) fn cached_read_at(
         &self,
         offset: usize,
         writer: &mut VmWriter,
@@ -58,7 +59,7 @@ impl VirtioFsInode {
             return self.direct_read_at(offset, writer, fh, flags);
         }
 
-        // FIXME: The virtio-fs session currently always requests `AUTO_INVAL_DATA`,
+        // FIXME: The session currently always requests `AUTO_INVAL_DATA`,
         // so cached reads refresh attributes before checking the cached file size.
         // If this flag becomes optional, reads that stay below EOF should be allowed
         // to use still-valid cached attributes.
@@ -77,7 +78,7 @@ impl VirtioFsInode {
     }
 
     /// Reads file data directly from the server.
-    pub(in virtiofs) fn direct_read_at(
+    pub(in fuse) fn direct_read_at(
         &self,
         offset: usize,
         writer: &mut VmWriter,
@@ -118,7 +119,7 @@ impl VirtioFsInode {
     /// Cached writes use write-through semantics: they copy user bytes into the
     /// page cache, flush the dirtied range to the server, and commit metadata
     /// only after writeback succeeds.
-    pub(in virtiofs) fn cached_write_at(
+    pub(in fuse) fn cached_write_at(
         &self,
         write_offset: WriteOffset,
         reader: &mut VmReader,
@@ -137,7 +138,7 @@ impl VirtioFsInode {
         let offset = self.resolve_write_offset(write_offset);
         let requested_end = offset
             .checked_add(write_len)
-            .ok_or_else(|| errno!(EOVERFLOW, "virtiofs write size overflow"))?;
+            .ok_or_else(|| errno!(EOVERFLOW, "FUSE write size overflow"))?;
 
         let old_size = self.size();
         let page_cache = inner.page_cache_mut().unwrap();
@@ -174,7 +175,7 @@ impl VirtioFsInode {
     }
 
     /// Writes file data directly to the server.
-    pub(in virtiofs) fn direct_write_at(
+    pub(in fuse) fn direct_write_at(
         &self,
         write_offset: WriteOffset,
         reader: &mut VmReader,
@@ -187,7 +188,7 @@ impl VirtioFsInode {
         let offset = self.resolve_write_offset(write_offset);
         let write_end = offset
             .checked_add(write_len)
-            .ok_or_else(|| errno!(EOVERFLOW, "virtiofs write size overflow"))?;
+            .ok_or_else(|| errno!(EOVERFLOW, "FUSE write size overflow"))?;
 
         if let Some(page_cache) = inner.page_cache() {
             page_cache.invalidate_range(offset..write_end)?;
@@ -197,7 +198,7 @@ impl VirtioFsInode {
 
         let new_size = offset
             .checked_add(written)
-            .ok_or_else(|| errno!(EOVERFLOW, "virtiofs write size overflow"))?;
+            .ok_or_else(|| errno!(EOVERFLOW, "FUSE write size overflow"))?;
 
         // Evict pages that may have been loaded by readahead while the direct
         // write was in progress.
@@ -223,13 +224,13 @@ impl VirtioFsInode {
     pub(super) fn open_transient_handle(
         &self,
         access_mode: AccessMode,
-    ) -> Result<Arc<VirtioFsOpenHandle>> {
+    ) -> Result<Arc<FuseOpenHandle<T>>> {
         let fs = self.fs_ref();
         let flags = access_mode as u32;
         let open_out = fs
             .session()
             .do_fuse_op(self.nodeid(), OpenOperation::new(OpenReq::new(flags)))?;
-        Ok(VirtioFsOpenHandle::new(
+        Ok(FuseOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
             access_mode,
@@ -277,7 +278,7 @@ impl VirtioFsInode {
                 Some(request_offset) => request_offset,
                 None if total_written > 0 => return Ok(total_written),
                 None => {
-                    return Err(errno!(EOVERFLOW, "virtiofs write offset overflow"));
+                    return Err(errno!(EOVERFLOW, "FUSE write offset overflow"));
                 }
             };
             let ret = fs
@@ -306,7 +307,7 @@ impl VirtioFsInode {
                     return Ok(total_written);
                 }
 
-                return Err(errno!(EIO, "virtiofs write response is too large"));
+                return Err(errno!(EIO, "FUSE write response is too large"));
             }
             if written == 0 {
                 break;
@@ -333,7 +334,7 @@ impl VirtioFsInode {
         let inode = self
             .weak_self
             .upgrade()
-            .ok_or_else(|| errno!(EIO, "virtiofs inode is unavailable"))?;
+            .ok_or_else(|| errno!(EIO, "FUSE inode is unavailable"))?;
         let fs = self.fs_ref();
 
         let open_out = fs.session().do_fuse_op(
@@ -350,7 +351,7 @@ impl VirtioFsInode {
         } else {
             CachePolicy::Direct
         };
-        let open_handle = VirtioFsOpenHandle::new(
+        let open_handle = FuseOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
             access_mode,
@@ -372,11 +373,7 @@ impl VirtioFsInode {
             self.open_handles.insert(&open_handle);
         }
 
-        Ok(Box::new(VirtioFsFile::new(
-            inode,
-            open_handle,
-            cache_policy,
-        )))
+        Ok(Box::new(FuseFile::new(inode, open_handle, cache_policy)))
     }
 
     pub(super) fn open_directory(
@@ -387,13 +384,13 @@ impl VirtioFsInode {
         let inode = self
             .weak_self
             .upgrade()
-            .ok_or_else(|| errno!(EIO, "virtiofs inode is unavailable"))?;
+            .ok_or_else(|| errno!(EIO, "FUSE inode is unavailable"))?;
         let fs = self.fs_ref();
 
         let open_out = fs
             .session()
             .do_fuse_op(self.nodeid(), OpendirOperation::new(OpenReq::new(0)))?;
-        let open_handle = VirtioFsOpenHandle::new(
+        let open_handle = FuseOpenHandle::new(
             open_out.fh(),
             self.nodeid(),
             access_mode,
@@ -403,7 +400,7 @@ impl VirtioFsInode {
             ReleaseOptions::new(ReleaseKind::Directory, ReleaseFlags::empty()),
         );
 
-        Ok(Box::new(VirtioFsDir::new(inode, open_handle)))
+        Ok(Box::new(FuseDir::new(inode, open_handle)))
     }
 
     /// Commits an `EntryReply` reply for this cached inode.
@@ -432,7 +429,7 @@ impl VirtioFsInode {
     /// `READDIR` does not return a complete attribute reply for the directory,
     /// but successful directory reads may observe server-side changes. Expiring
     /// attributes forces later metadata-sensitive operations to revalidate.
-    pub(in virtiofs) fn readdir(
+    pub(in fuse) fn readdir(
         &self,
         fh: FuseFileHandle,
         offset: usize,
@@ -493,7 +490,7 @@ impl VirtioFsInode {
         };
         if let Err(err) = self.setattr(setattr_req) {
             warn!(
-                "virtiofs set_time failed for inode {}: {:?}",
+                "FUSE set_time failed for inode {}: {:?}",
                 self.nodeid().as_u64(),
                 err
             );
@@ -529,7 +526,7 @@ impl VirtioFsInode {
                 move || {
                     if let Err(err) = fs.session().forget(nodeid, nlookup) {
                         warn!(
-                            "virtiofs forget failed for inode {} with nlookup {}: {:?}",
+                            "FUSE forget failed for inode {} with nlookup {}: {:?}",
                             nodeid.as_u64(),
                             nlookup,
                             err
@@ -566,12 +563,12 @@ impl VirtioFsInode {
         if lookup_reply.nodeid() != old_nodeid || lookup_reply.generation() != self.generation() {
             if let Err(err) = fs.session().forget(lookup_reply.nodeid(), 1) {
                 warn!(
-                    "virtiofs forget failed for stale lookup inode {}: {:?}",
+                    "FUSE forget failed for stale lookup inode {}: {:?}",
                     lookup_reply.nodeid().as_u64(),
                     err
                 );
             }
-            return Err(errno!(ESTALE, "virtiofs stale dentry after revalidate"));
+            return Err(errno!(ESTALE, "FUSE stale dentry after revalidate"));
         }
 
         self.commit_entry_reply(
@@ -593,7 +590,7 @@ impl VirtioFsInode {
     /// It is a cheap no-op while the cached attributes are still valid. When a
     /// refresh is needed, the supplied FUSE file handle is passed to `GETATTR`
     /// so the server may return handle-specific attributes.
-    pub(in virtiofs) fn revalidate_attr(&self, fh: Option<FuseFileHandle>) -> Result<()> {
+    pub(in fuse) fn revalidate_attr(&self, fh: Option<FuseFileHandle>) -> Result<()> {
         let now = MonotonicCoarseClock::get().read_time();
         if self.inner.read().is_attr_valid(now) {
             return Ok(());
@@ -615,7 +612,7 @@ impl VirtioFsInode {
     }
 }
 
-impl Drop for VirtioFsInode {
+impl<T: FuseTransport> Drop for FuseInode<T> {
     // FUSE forgets must run outside Drop: the session may sleep and
     // may need VFS locks; defer to the work queue.
     fn drop(&mut self) {

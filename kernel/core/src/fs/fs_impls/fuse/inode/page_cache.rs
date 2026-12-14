@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Page cache backend implementation for `VirtioFsInode`.
+//! Page cache backend implementation for `FuseInode`.
 
 use core::ops::Deref;
 
 use aster_fuse::{FuseCompletion, FuseNodeId, ReadReq, WriteFlags, WriteReq};
-use aster_virtio::device::filesystem::{
-    device::{FuseSession, MAX_READ_DATA_PAGES_PER_REQUEST, MAX_WRITE_DATA_PAGES_PER_REQUEST},
-    pool::{FuseReplyBuf, FuseReplyBufs, FuseRequestBuf, FuseRequestBufs},
-};
 use io_util::batch::IoBatch;
 use ostd::mm::{Segment, io::util::HasVmReaderWriter};
 use smallvec::SmallVec;
 
-use super::{super::open_handle::VirtioFsOpenHandle, VirtioFsInode};
+use super::{
+    super::{
+        open_handle::FuseOpenHandle,
+        session::FuseSession,
+        transport::{FuseTransport, ReplyBufs, RequestBufs},
+    },
+    FuseInode,
+};
 use crate::{
     fs::file::AccessMode,
     prelude::*,
@@ -22,7 +25,7 @@ use crate::{
     },
 };
 
-impl PageCacheBackend for VirtioFsInode {
+impl<T: FuseTransport> PageCacheBackend for FuseInode<T> {
     fn local_error_record(&self) -> Option<&Arc<ErrorRecord>> {
         self.local_error_record.as_ref()
     }
@@ -70,7 +73,7 @@ impl PageCacheBackend for VirtioFsInode {
         // Split the page run into device-limited request chunks, each issued
         // as its own FUSE_READ.
         while pages.len() > 0 {
-            let chunk_len = pages.len().min(MAX_READ_DATA_PAGES_PER_REQUEST);
+            let chunk_len = pages.len().min(T::MAX_READ_PAGES);
             let chunk_start = pages.start_idx();
             let read_offset = chunk_start * PAGE_SIZE;
             let read_len = chunk_len * PAGE_SIZE;
@@ -129,10 +132,7 @@ impl PageCacheBackend for VirtioFsInode {
         let max_pages_by_write = (session.max_write() as usize / PAGE_SIZE).max(1);
 
         while pages.len() > 0 {
-            let chunk_len = pages
-                .len()
-                .min(MAX_WRITE_DATA_PAGES_PER_REQUEST)
-                .min(max_pages_by_write);
+            let chunk_len = pages.len().min(T::MAX_WRITE_PAGES).min(max_pages_by_write);
             let chunk_start = pages.start_idx();
             let chunk_offset = chunk_start * PAGE_SIZE;
 
@@ -164,12 +164,12 @@ impl PageCacheBackend for VirtioFsInode {
     }
 }
 
-struct ReadChunk {
+struct ReadChunk<T: FuseTransport> {
     pages: SmallVec<[LockedCachePage; 1]>,
-    data_bufs: FuseReplyBufs,
+    data_bufs: ReplyBufs<T>,
 }
 
-impl ReadChunk {
+impl<T: FuseTransport> ReadChunk<T> {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             pages: SmallVec::with_capacity(capacity),
@@ -179,21 +179,21 @@ impl ReadChunk {
 
     fn push(&mut self, locked_page: LockedCachePage) -> Result<()> {
         let cache_page = locked_page.deref().clone();
-        let data_buf = FuseReplyBuf::new_map(Segment::from(cache_page).into())?;
+        let data_buf = T::map_reply_buf(Segment::from(cache_page).into())?;
         self.pages.push(locked_page);
         self.data_bufs.push(data_buf);
         Ok(())
     }
 }
 
-struct WriteChunk {
-    prepared_pages: SmallVec<[PreparedWritePage; 1]>,
-    data_bufs: FuseRequestBufs,
+struct WriteChunk<T: FuseTransport> {
+    prepared_pages: SmallVec<[PreparedWritePage<T>; 1]>,
+    data_bufs: RequestBufs<T>,
     total_len: usize,
 }
 
-impl WriteChunk {
-    fn single(prepared: PreparedWritePage) -> Self {
+impl<T: FuseTransport> WriteChunk<T> {
+    fn single(prepared: PreparedWritePage<T>) -> Self {
         let mut chunk = Self::with_capacity(1);
         chunk.push_prepared(prepared);
         chunk
@@ -207,12 +207,12 @@ impl WriteChunk {
         }
     }
 
-    fn push_prepared(&mut self, prepared: PreparedWritePage) {
+    fn push_prepared(&mut self, prepared: PreparedWritePage<T>) {
         self.total_len += prepared.writeback_len;
         self.prepared_pages.push(prepared);
     }
 
-    fn start_writeback(self) -> (SmallVec<[LockedCachePage; 1]>, FuseRequestBufs, usize) {
+    fn start_writeback(self) -> (SmallVec<[LockedCachePage; 1]>, RequestBufs<T>, usize) {
         let Self {
             prepared_pages,
             mut data_bufs,
@@ -229,22 +229,22 @@ impl WriteChunk {
     }
 }
 
-struct PreparedWritePage {
+struct PreparedWritePage<T: FuseTransport> {
     writeback_len: usize,
     locked_page: LockedCachePage,
-    data_buf: FuseRequestBuf,
+    data_buf: T::RequestBuf,
 }
 
-impl PreparedWritePage {
-    fn start_writeback(mut self) -> (LockedCachePage, FuseRequestBuf) {
+impl<T: FuseTransport> PreparedWritePage<T> {
+    fn start_writeback(mut self) -> (LockedCachePage, T::RequestBuf) {
         self.locked_page.start_writeback();
 
         (self.locked_page, self.data_buf)
     }
 }
 
-impl VirtioFsInode {
-    fn readable_page_handle(&self) -> Result<Arc<VirtioFsOpenHandle>> {
+impl<T: FuseTransport> FuseInode<T> {
+    fn readable_page_handle(&self) -> Result<Arc<FuseOpenHandle<T>>> {
         if let Some(open_handle) = self.open_handles.find_readable_handle() {
             return Ok(open_handle);
         }
@@ -252,7 +252,7 @@ impl VirtioFsInode {
         self.open_transient_handle(AccessMode::O_RDONLY)
     }
 
-    fn writable_page_handle(&self) -> Result<Arc<VirtioFsOpenHandle>> {
+    fn writable_page_handle(&self) -> Result<Arc<FuseOpenHandle<T>>> {
         if let Some(open_handle) = self.open_handles.find_writable_handle() {
             return Ok(open_handle);
         }
@@ -260,17 +260,17 @@ impl VirtioFsInode {
         self.open_transient_handle(AccessMode::O_RDWR)
     }
 
-    pub(in crate::fs::fs_impls::virtiofs) fn invalidate_whole_page_cache(&self) -> Result<()> {
+    pub(in crate::fs::fs_impls::fuse) fn invalidate_whole_page_cache(&self) -> Result<()> {
         self.inner.write().invalidate_page_cache()
     }
 }
 
-fn prepare_write_page(
+fn prepare_write_page<T: FuseTransport>(
     page_start: usize,
     locked_page: LockedCachePage,
     file_size: usize,
-    session: &FuseSession,
-) -> Result<PreparedWritePage> {
+    session: &FuseSession<T>,
+) -> Result<PreparedWritePage<T>> {
     // The completion callback clears the writeback flag without taking the
     // page lock, so it is safe to wait while retaining this guard.
     locked_page.wait_until_finish_writing_back();
@@ -291,12 +291,12 @@ fn prepare_write_page(
     })
 }
 
-fn submit_read_chunk(
-    session: &FuseSession,
+fn submit_read_chunk<T: FuseTransport>(
+    session: &FuseSession<T>,
     nodeid: FuseNodeId,
-    handle: Arc<VirtioFsOpenHandle>,
+    handle: Arc<FuseOpenHandle<T>>,
     read_req: ReadReq,
-    chunk: ReadChunk,
+    chunk: ReadChunk<T>,
     io_batch: &mut IoBatch,
 ) -> Result<()> {
     let ReadChunk { pages, data_bufs } = chunk;
@@ -315,12 +315,12 @@ fn submit_read_chunk(
         .map(|waiter| io_batch.push(waiter))
 }
 
-fn submit_write_chunk(
-    session: &FuseSession,
+fn submit_write_chunk<T: FuseTransport>(
+    session: &FuseSession<T>,
     nodeid: FuseNodeId,
-    handle: Arc<VirtioFsOpenHandle>,
+    handle: Arc<FuseOpenHandle<T>>,
     write_offset: usize,
-    chunk: WriteChunk,
+    chunk: WriteChunk<T>,
     io_batch: &mut IoBatch,
 ) -> Result<()> {
     let (pages, data_bufs, total_len) = chunk.start_writeback();
@@ -339,7 +339,7 @@ fn submit_write_chunk(
         // FIXME: Handle short FUSE writeback by invalidating or retrying unwritten
         // page contents. For now, continue with the usual writeback completion.
         if let FuseCompletion::MalformedResponse | FuseCompletion::RemoteError(_) = status {
-            ostd::error!("virtiofs writeback failed; page data may be lost");
+            ostd::error!("FUSE writeback failed; page data may be lost");
         }
 
         for page in completion_pages.iter() {
@@ -376,7 +376,7 @@ fn complete_read_pages(
         // The server returned more data than the request asked for; treat the
         // reply as malformed and leave the pages untouched.
         ostd::error!(
-            "virtiofs read failed; payload length {} exceeds {}",
+            "FUSE read failed; payload length {} exceeds {}",
             payload_len,
             read_size
         );
@@ -403,13 +403,13 @@ fn validate_page_range(start_idx: usize, page_count: usize, file_size: usize) ->
 
     let last_idx = start_idx
         .checked_add(page_count - 1)
-        .ok_or_else(|| errno!(EOVERFLOW, "virtiofs page index overflow"))?;
+        .ok_or_else(|| errno!(EOVERFLOW, "FUSE page index overflow"))?;
     let last_offset = last_idx
         .checked_mul(PAGE_SIZE)
-        .ok_or_else(|| errno!(EOVERFLOW, "virtiofs page offset overflow"))?;
+        .ok_or_else(|| errno!(EOVERFLOW, "FUSE page offset overflow"))?;
 
     if last_offset >= file_size {
-        return Err(errno!(EINVAL, "virtiofs page is beyond EOF"));
+        return Err(errno!(EINVAL, "FUSE page is beyond EOF"));
     }
 
     Ok(())

@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Virtio-fs filesystem support backed by FUSE requests.
+//! FUSE file systems.
+//!
+//! The FUSE client translates VFS operations into FUSE requests and keeps the
+//! inode, attribute and page caches. It is generic over a
+//! [`FuseTransport`](transport::FuseTransport), which delivers the requests
+//! to the server:
+//!
+//! - `virtiofs` sends them to the host through a virtio-fs device.
 
 mod dir;
 mod file;
 mod fs;
 mod inode;
 mod open_handle;
+mod session;
+mod transport;
+mod virtiofs;
 
 use core::time::Duration;
 
@@ -19,7 +29,7 @@ use crate::{
 };
 
 pub(super) fn init() {
-    crate::fs::vfs::registry::register(&fs::VIRTIOFS_TYPE).unwrap();
+    crate::fs::vfs::registry::register(&virtiofs::VIRTIOFS_TYPE).unwrap();
 }
 
 impl From<FuseError> for Error {
@@ -28,9 +38,9 @@ impl From<FuseError> for Error {
         match error {
             FuseError::ResourceAlloc(error) => Error::from(error),
             FuseError::MalformedResponse => {
-                errno!(EIO, "malformed virtiofs response")
+                errno!(EIO, "malformed FUSE response")
             }
-            FuseError::PageFault => errno!(EFAULT, "page fault in virtiofs"),
+            FuseError::PageFault => errno!(EFAULT, "page fault in FUSE"),
             FuseError::RemoteError(code) => {
                 let errno = code
                     .checked_neg()
